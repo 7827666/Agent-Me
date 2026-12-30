@@ -164,9 +164,11 @@ jobs:
             fi
           done
 
-          # The widget already contains both architectures. Re-sign only the
-          # binaries replaced above. Recursive signing discards its sandbox.
-          widget="$uni_app/Contents/PlugIns/MuseWidget.appex"
+          # The widget and its windowless host are already universal. Keep
+          # their signatures intact when replacing the top-level binaries.
+          helper="$uni_app/Contents/Helpers/AgentMe Muse.app"
+          widget="$helper/Contents/PlugIns/MuseWidget.appex"
+          lipo "$helper/Contents/MacOS/MuseWidgetHost" -verify_arch arm64 x86_64
           lipo "$widget/Contents/MacOS/MuseWidget" -verify_arch arm64 x86_64
           for sidecar in mihomo xray; do
             codesign --force --sign - "$uni_app/Contents/MacOS/$sidecar"
