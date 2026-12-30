@@ -1,0 +1,272 @@
+// Read only the mounted chat transcript. A background WebView may be hidden
+// at the window level while its conversation is still laid out normally.
+(() => {
+  const empty = '{"messages":[],"truncated":false,"canSend":false,"allowChoices":false,"revision":""}';
+  try {
+    if (window !== window.top || location.protocol !== "https:" || location.port ||
+        !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*muse\.ai$/i.test(location.hostname) ||
+        !/^\/(?:(?:chat|c|hatch)(?:\/[\w.-]+)?\/?)?$/.test(location.pathname) ||
+        /^\/(?:chat|c|hatch)\/(?:login|settings|account|profile|auth|network|share)\/?$/i.test(location.pathname)) {
+      return empty;
+    }
+
+    const excluded = [
+      "nav", "aside", "header", "footer", "dialog", "form", "button", "input", "textarea", "select",
+      "a", "script", "style", "noscript", "template", "svg", "iframe", "time", "audio", "video",
+      "[hidden]", "[inert]", "[aria-hidden=true]", "[aria-modal=true]", "[contenteditable]:not([contenteditable=false])",
+      '[role="button"]', '[role="link"]', '[role="textbox"]', '[role="search"]', '[role="navigation"]',
+      '[role="complementary"]', '[role="dialog"]', '[role="menu"]', '[role="toolbar"]',
+      '[data-hatch-avatar-host]', '[data-hatch-media-owner]', '[data-sensitive]', '[data-private]',
+      '[role="status"]', '[role="alert"]', '.sr-only', '.visually-hidden', 'details:not([open])',
+      '[data-message-author-role="system" i]', '[data-message-author-role="tool" i]', '[data-role="system" i]', '[data-role="tool" i]',
+      ...["sidebar", "side-panel", "settings", "login", "composer", "draft", "password", "sensitive",
+          "attachment", "tool-call", "reasoning", "message-actions", "message-preview"].flatMap(name =>
+        ['[data-testid*="' + name + '" i]', '[class*="' + name + '" i]']),
+    ].join(",");
+    const visible = new WeakMap();
+    function allowed(el) {
+      if (!el) return true;
+      if (visible.has(el)) return visible.get(el);
+      let ok = !el.matches(excluded) && allowed(el.parentElement);
+      if (ok) {
+        const css = getComputedStyle(el);
+        ok = css.display !== "none" && css.visibility === "visible" &&
+          css.contentVisibility !== "hidden" && Number(css.opacity) > 0;
+      }
+      visible.set(el, ok);
+      return ok;
+    }
+
+    const feed = '[data-testid="message-list"],[data-testid*="chat-messages" i],[data-testid*="message-feed" i],[data-hatch-message-list]';
+    const list = feed + ',[role="log"]';
+    const mounted = el => {
+      if (!allowed(el)) return false;
+      const rect = el.getBoundingClientRect();
+      return (rect.width > 0 && rect.height > 0) || getComputedStyle(el).display === "contents";
+    };
+    // Never concatenate separate panes. A lone dedicated feed without a main
+    // landmark is readable, but it cannot establish ownership of an editor.
+    const mains = Array.from(document.querySelectorAll('main,[role="main"]')).filter(mounted);
+    const lists = Array.from(document.querySelectorAll(list)).filter(mounted);
+    if (mains.length > 1 || (!mains.length && (lists.length !== 1 || !lists[0].matches(feed)))) return empty;
+    const main = mains[0];
+    const localLists = main ? lists.filter(el => main.contains(el)) : lists;
+    if (localLists.length > 1) return empty;
+    const root = localLists[0] || main;
+    const message = [
+      "[data-message-id]", "[data-message-author-role]", "[data-hatch-message-id]", "[data-hatch-message]",
+      '[data-role="assistant"]', '[data-role="user"]', '[data-testid="message-bubble"]',
+      '[data-testid="assistant-message" i]', '[data-testid="user-message" i]', '[data-testid="assistant-response" i]',
+      '[class~="message-bubble" i]', '[class*="message-bubble-" i]',
+    ].join(",");
+    const turn = '[data-testid*="conversation-turn" i],[data-testid="message-text"],[class*="message-content" i],[class~="chat-message" i],[class*="chat-message-" i]';
+    const fallback = 'article,[class*="markdown" i],[class~="prose" i],[data-testid="assistant"],[data-testid="response"]';
+    // A log alongside unwrapped message rows is not necessarily the chat.
+    if (main && root !== main) {
+      for (const el of main.querySelectorAll(message + "," + turn)) {
+        if (!root.contains(el) && !el.contains(root) && mounted(el)) return empty;
+      }
+    }
+    // Keep one DOM boundary per bubble. Distinct rows can legitimately have
+    // identical text. A conversation turn can itself contain several bubbles.
+    const rows = new Set();
+    for (const el of root.querySelectorAll([message, turn, fallback].join(","))) {
+      const inList = el.closest(list);
+      const explicit = el.matches(message);
+      if (!inList && (!el.closest('main,[role="main"]') || (!explicit && !el.matches(turn)))) continue;
+      if (inList === el || !allowed(el)) continue;
+      const parent = el.parentElement;
+      if (!explicit && parent?.closest(message)) continue;
+      if (!explicit && !el.matches(turn) && parent?.closest(turn + "," + fallback)) continue;
+      for (let p = parent; p; p = p.parentElement) rows.delete(p);
+      rows.add(el);
+    }
+
+    function speaker(el) {
+      let inferred = "unknown";
+      for (let p = el; p && !p.matches(list + ',main,[role="main"]'); p = p.parentElement) {
+        const role = p.getAttribute("data-message-author-role") || p.getAttribute("data-role") ||
+          p.getAttribute("data-sender") || p.getAttribute("data-hatch-message");
+        if (/^(user|human|self|me)$/i.test(role)) return "user";
+        if (/^(assistant|model|bot|ai|muse)$/i.test(role)) return "assistant";
+        const marker = (p.getAttribute("data-testid") || "") + " " + (p.getAttribute("class") || "");
+        if (inferred !== "unknown") continue;
+        if (/(?:^|[\s_-])(?:user|human)(?:$|[\s_-])/i.test(marker)) inferred = "user";
+        if (/(?:^|[\s_-])(?:assistant|bot|reply)(?:$|[\s_-])/i.test(marker)) inferred = "assistant";
+      }
+      return inferred;
+    }
+
+    function readText(row) {
+      // Read text nodes only after pruning controls, links and hidden branches.
+      let text = "";
+      let complete = true;
+      function walk(el) {
+        if (el.matches('pre,code,kbd,samp,img,picture,canvas,object,embed,figure,table,[data-attachment-id],[data-upload-id]')) {
+          complete = false;
+        }
+        for (const child of el.childNodes) {
+          if (text.length > 16000) { complete = false; break; }
+          if (child.nodeType === 3) {
+            text += child.nodeValue.slice(0, 16001 - text.length);
+          } else if (child.nodeType === 1) {
+            if (!allowed(child)) { complete = false; continue; }
+            const block = /^(BR|P|DIV|PRE|BLOCKQUOTE|LI|TR|H[1-6])$/.test(child.tagName);
+            if (block && text && !text.endsWith("\n")) text += "\n";
+            walk(child);
+            if (block && text && !text.endsWith("\n")) text += "\n";
+          }
+        }
+      }
+      walk(row);
+      if (/-----BEGIN [A-Z ]*PRIVATE KEY/i.test(text)) return { content: "", complete: false };
+      const safe = text.split(/\r?\n/).filter(line =>
+        !/(?:\b(?:bearer|authorization|password|cookie|api[_ -]?key|(?:access[_ -]?|refresh[_ -]?)?token|secret)\b|\bsk-[\w-]{12,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+|密码|验证码|密钥)/i.test(line)
+      ).join("\n").replace(/(?:(?:https?|ftp|file|blob|data|mailto|javascript):|www\.)\S+/gi, "");
+      const content = (safe.includes("@") ? safe.replace(/[^\s@]{1,80}@[^\s@.]+\.[^\s@]+/g, "") : safe).trim();
+      complete = complete && text.length <= 16000 && content === text.trim() && !/[\x60]|\]\s*\(|~~~/u.test(content);
+      return { content, complete };
+    }
+
+    function explicitAssistant(row, content) {
+      // A nested bubble must represent the entire turn. An omitted sibling
+      // might contain a warning that changes the meaning of a suggested reply.
+      let confirmed = false;
+      for (let p = row; p && !p.matches(list + ',main,[role="main"]'); p = p.parentElement) {
+        if (p.matches("code,pre")) return false;
+        if (!p.matches(message + "," + turn)) continue;
+        if (p !== row) {
+          const outer = readText(p);
+          if (!outer.complete || outer.content !== content) return false;
+        }
+        const role = p.getAttribute("data-message-author-role") || p.getAttribute("data-role") ||
+          p.getAttribute("data-sender") || p.getAttribute("data-hatch-message");
+        if (role && !/^(assistant|model|bot|ai|muse)$/i.test(role)) return false;
+        if (role || p.matches('[data-testid="assistant-message" i],[data-testid="assistant-response" i]')) confirmed = true;
+      }
+      return confirmed;
+    }
+
+    const messages = [];
+    const recentIds = [];
+    let latestOmitted = false;
+    let cleanAssistant = false;
+    let remaining = 180000;
+    let truncated = false;
+    for (const row of Array.from(rows).reverse()) {
+      const rect = row.getBoundingClientRect();
+      if ((!rect.width || !rect.height) && getComputedStyle(row).display !== "contents") continue;
+      let { content, complete } = readText(row);
+      if (!content) {
+        if (!messages.length) latestOmitted = true;
+        continue;
+      }
+      if (messages.length === 80 || remaining <= 0) {
+        truncated = true;
+        break;
+      }
+      const limit = Math.min(16000, remaining);
+      if (!messages.length && !latestOmitted && complete && content.length <= limit && speaker(row) === "assistant") {
+        cleanAssistant = explicitAssistant(row, content);
+      }
+      if (content.length > limit) {
+        content = content.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
+        truncated = true;
+      }
+      if (!content) break;
+      if (recentIds.length < 4) {
+        const source = row.closest("[data-message-id],[data-hatch-message-id]");
+        recentIds.push(source?.getAttribute("data-message-id") || source?.getAttribute("data-hatch-message-id"));
+      }
+      messages.push({ role: speaker(row), content });
+      remaining -= content.length;
+    }
+    if (!messages.length) return empty;
+    messages.reverse();
+
+    // Keep ordinary messages visible even while another action blocks replies.
+    // Inspect control state only. Never include a draft, attachment or URL in IPC.
+    const shown = el => {
+      const rect = el.getBoundingClientRect();
+      if (!rect.width || !rect.height || el.closest('[hidden],[inert],[aria-hidden="true"]')) return false;
+      for (let p = el; p; p = p.parentElement) {
+        const s = getComputedStyle(p);
+        if (s.visibility !== "visible" || Number(s.opacity) === 0 || s.contentVisibility === "hidden") return false;
+      }
+      return true;
+    };
+    const editors = Array.from(document.querySelectorAll('textarea,[contenteditable="true"],[role="textbox"]'));
+    const buttons = Array.from(document.querySelectorAll("button"));
+    const visibleEditors = editors.filter(shown);
+    const editor = visibleEditors.length === 1 ? visibleEditors[0] : null;
+    const blocked = [
+      'dialog[open]', '[role="dialog"]', '[role="alertdialog"]', '[aria-modal="true"]',
+      '[aria-busy="true"]', '[data-streaming="true"]', '[data-testid*="approv" i]',
+      '[class*="approval" i]', '[data-testid*="confirm" i]', '[data-testid*="stop" i]',
+      '[class*="permission" i]', '[class*="authorize" i]', '[class*="consent" i]', '[data-testid*="permiss" i]',
+      '[data-testid*="streaming" i]', 'input[type="password"]', 'input[type="email"]', 'input[autocomplete="one-time-code"]',
+    ].join(",");
+    const attachments = [
+      '[data-attachment-id]', '[data-upload-id]', '[data-testid*="attachment-preview" i]',
+      '[data-testid*="file-chip" i]', '[class*="attachment-preview" i]', '[class*="file-chip" i]',
+      '[data-testid="attachment"]', '[class~="attachment"]', '[data-testid*="upload-progress" i]',
+      '[data-testid*="pending-upload" i]', '[class*="pending-attachment" i]',
+    ].join(",");
+    function composer() {
+      if (!editor || !main || !main.contains(editor) || lists.length !== 1 || localLists.length !== 1 ||
+          root.contains(editor) || latestOmitted || messages.at(-1).role === "user" ||
+          window.__maamWebReplyTracker?.pending || Object.keys(window.__maamGroupJobs || {}).length ||
+          editor.readOnly || editor.matches(':disabled,[aria-disabled=true],[aria-readonly=true]') ||
+          editor.closest('nav,aside,header,[role="search"],[role="navigation"],[role="complementary"],' +
+            '[data-message-id],[data-message-author-role],[data-testid*="settings" i],[class*="sidebar" i],[class*="settings" i]') ||
+          Array.from(document.querySelectorAll(blocked)).some(shown)) return null;
+      const hint = [editor.getAttribute("aria-label"), editor.getAttribute("placeholder"),
+        editor.getAttribute("data-placeholder"), editor.getAttribute("data-testid")].join(" ");
+      if (!/message|composer|消息|訊息|发给\s*Muse|发送给\s*Muse/i.test(hint) ||
+          /search|filter|comment|edit|login|搜索|筛选|编辑|评论|登录/i.test(hint)) return null;
+      if (!(editor instanceof HTMLTextAreaElement) && !editor.isContentEditable) return null;
+      const scope = editor.closest("form") || editor.parentElement?.closest('[data-testid*="composer" i],[class~="composer"]') || editor.parentElement;
+      if (!scope || scope.matches('main,[role="main"],body,html') ||
+          scope.matches("form[action],form[target]") ||
+          Array.from(document.querySelectorAll('input[type="file"]')).some(input => input.files?.length) ||
+          scope.querySelector(attachments + ",img,video,audio")) return null;
+      // The pending-file tray may be a sibling of the form or a portal. Only
+      // ignore file previews already scoped to a mounted transcript bubble.
+      for (const item of document.querySelectorAll(attachments)) {
+        if (!shown(item)) continue;
+        const row = item.parentElement?.closest(message);
+        if (!row || !rows.has(row)) return null;
+      }
+      let send = null;
+      const sendName = /^(?:send(?:[ _-]message)?(?:[ _-]button)?|发送(?:消息)?|發送(?:訊息)?|傳送(?:訊息)?)$/i;
+      for (const btn of document.querySelectorAll('button,[role="button"]')) {
+        if (!shown(btn) || btn.closest('nav,aside,header,a,[contenteditable]')) continue;
+        const labels = [btn.getAttribute("aria-label"), btn.getAttribute("title"), btn.innerText]
+          .map(s => (s || "").trim()).filter(Boolean);
+        const testId = btn.getAttribute("data-testid") || "";
+        if ([...labels, testId].some(s => /stop|cancel generation|approv|confirm|allow|reject|permission|decline|authorize|deny|停止|批准|审批|确认|同意|拒绝|允许|授权|中止/i.test(s))) return null;
+        if (!labels.some(s => sendName.test(s)) && !sendName.test(testId)) continue;
+        if (send || !scope.contains(btn) || !btn.matches("button") || labels.some(s => !sendName.test(s)) ||
+            btn.matches('[formaction],[form],[formtarget],[popovertarget],[commandfor]') ||
+            /delete|remove|pay|upload|voice|record|attach|purchase|submit|删除|支付|提交|上传|语音|录音|附件/i.test(testId)) return null;
+        send = btn;
+      }
+      return send;
+    }
+    const send = composer();
+    const occupied = send && (editor instanceof HTMLTextAreaElement ? editor.value.length > 0 :
+      editor.childNodes.length > 0 && !(editor.childNodes.length === 1 && editor.firstChild.nodeName === "BR"));
+    // Index the exact pair in this document so the sender never guesses or
+    // searches for a substitute. A draft changes the phase, not the topic.
+    const pair = send ? editors.indexOf(editor) + "." + buttons.indexOf(send) : "-";
+    const context = JSON.stringify([location.origin, location.pathname, location.search, location.hash,
+      performance.timeOrigin, messages.length, recentIds, messages.slice(-4), cleanAssistant, pair]);
+    let hash = 2166136261;
+    for (let i = 0; i < context.length; i++) hash = Math.imul(hash ^ context.charCodeAt(i), 16777619);
+    const revision = (occupied ? "d" : "e") + pair + "." + (hash >>> 0).toString(36);
+    const canSend = Boolean(send && !occupied && window.__maamMuseCardSent !== revision);
+    return JSON.stringify({ messages, truncated, canSend, allowChoices: canSend && cleanAssistant, revision });
+  } catch {
+    return empty;
+  }
+})()

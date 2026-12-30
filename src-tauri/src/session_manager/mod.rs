@@ -113,6 +113,8 @@ static BUILTIN_BROWSER_PROXY_MODE_CACHE: std::sync::OnceLock<std::sync::RwLock<S
 
 mod auth_flows;
 mod direct_chat;
+#[cfg(any(target_os = "macos", windows))]
+mod muse_card_history;
 mod group_chat;
 pub(crate) mod teamwork;
 mod integrations;
@@ -1252,6 +1254,7 @@ const INITIAL_SWITCH_SEQ: u64 = 1;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PrewarmMode {
   Background,
+  MuseCard,
   KeepReady,
   GroupChat,
 }
@@ -3593,10 +3596,18 @@ impl SessionManager {
         crate::refresh_tray_menu(app, snap);
       }
     }
+    #[cfg(any(target_os = "macos", windows))]
+    if event.cue_direct_chats.is_some() {
+      crate::muse_card::history_changed(app, None);
+    }
     Self::emit_to_shell(app, "manager-state-changed", &event);
   }
 
   fn emit_stream_delta(&self, app: &AppHandle, delta: &ChatStreamDeltaEvent) {
+    #[cfg(any(target_os = "macos", windows))]
+    if delta.kind == "direct" && delta.provider_id.as_deref() == Some("muse") {
+      crate::muse_card::history_changed(app, delta.account_uuid.as_deref());
+    }
     Self::emit_to_shell(app, "chat-stream-delta", delta);
   }
 
