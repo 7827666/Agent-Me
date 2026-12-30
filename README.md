@@ -15,6 +15,10 @@
 ## 核心特性
 
 ### 1. 现代桌面工作台与左侧平台收纳
+- **Muse 桌面卡片（macOS、Windows）** 打开「消息」，点击搜索框下方的「桌面卡片」。侧栏收起时，按 `⌘K` 或 `Ctrl+K` 搜索「卡片」，也可以右击菜单栏或托盘图标选择「Muse 桌面卡片」。
+  - 点击小头像只切换卡片里的会话，点击大头像进入主窗口。悬停查看剩余额度、重置时间和节点。卡片默认不置顶，可点图钉置顶。
+  - 长消息可滚动阅读。点「3 个选项」只跳转，点具体选项直接回复。语音默认「立即发」，可切到「先确认」核对收件人和文字。需要系统语音识别支持和麦克风权限。
+  - 卡片会在桌面显示会话内容。共享屏幕前可以点 × 关闭，重新点击入口即可打开。退出 AgentMe 时卡片一起关闭。
 - **轻量简洁双主题 UI** 支持亮色和暗色主题。可在顶部独立折叠 **「导航」** 和 **「列表」** 边栏，也可拖拽调整宽度。
 - **左侧平台收纳器**：支持在左侧导航栏点击 **「平台」** 弹出勾选面板，自由决定哪些 AI 平台（Muse、Hark、Hey Momo、Cue、小豆、ChatGPT Dot 及自定义站点）固定在左侧栏，未固定的平台也可在面板中点击直达。
 - **球形剩余额度进度条**：账号卡片、顶部标题栏与右侧详情抽屉均采用 SVG 环形进度条直观展示剩余额度与重置倒计时；悬浮弹出完整额度、额外额度与 Credits 详情卡。
@@ -97,6 +101,10 @@ node scripts/fetch-xray.mjs
 npm run tauri -- dev
 npm run tauri -- build --config src-tauri/tauri.desktop.conf.json
 ```
+
+### Muse 桌面卡片回归
+
+在项目根目录运行 `node scripts/test-muse-card-entry.mjs`，用模拟数据验证主窗口的开启按钮、窄栏布局和命令面板。运行 `node scripts/test-muse-card-interactions.mjs`、`node scripts/test-muse-card-send-mode.mjs` 和 `node scripts/test-muse-card-web.mjs` 检查会话切换、长选项和发送边界。可用 `CHROME_BIN` 指定本机 Chrome 或 Chromium。这些测试不会使用真实账号、录音或发送消息。macOS 的语音权限需在打包后的应用中验证。
 
 ### 本地性能回归
 
