@@ -416,11 +416,33 @@ async function check(read, submit, preview, install) {
   // A published document is a separate, non-text item after the reply. Its
   // visual preview contains a long excerpt, which can include action words.
   const documentTile = '<div data-message-id="result"><div class="flex flex-col">' +
-    '<div role="button" tabindex="0" data-testid="document-preview" class="block max-w-full w-80 cursor-pointer">' +
+    '<div role="button" tabindex="0" data-testid="file-card" class="block max-w-full w-80 cursor-pointer">' +
     '<div class="pointer-events-none overflow-hidden"><div class="aspect-video"><img alt="封面"></div>' +
     '<span class="truncate">交付说明</span><p>文件里提及确认时间和授权范围。</p></div></div>' +
     '<button>更多</button></div></div>';
   const result = earlier + newest + documentTile;
+  // A historical options group can occupy its own envelope with no marked
+  // paragraph. Unlike a normal text reply this has no inferred sender.
+  const disabledOption = closedChoice.replace(" disabled", ' disabled aria-disabled="true"');
+  const alternative = disabledOption.replace(/>[^<]+</, ">使用其他颜色<");
+  const separate = '<div data-message-id="choices"><div class="hatch-chat-groupable-bubble">' +
+    '<div>上次的方案</div><div>' + disabledOption + alternative + '</div></div></div>';
+  const archive = separate + newest + documentTile;
+  equal(summary(layout(hatch(archive)), rootUrl), latestText, "a retired standalone options group before a file");
+  equal(summary(hatch(archive + mine("稍后回复")), rootUrl), null, "wait for a new answer after a file");
+  equal(summary(hatch(archive + mine("再问") + answer(para("已更新"))), rootUrl), bot("已更新"),
+    "old choices and file cards do not suppress a subsequent reply");
+  equal(summary(hatch(newest + separate), rootUrl), null, "a standalone group at the end is not a text reply");
+  for (const change of [
+    [" disabled", ""], ['aria-disabled="true"', 'aria-disabled="false"'], ["cursor-default", "cursor-pointer"],
+    ['type="button"', 'type="submit"'], ["data-message-id", 'data-sender="user" data-message-id'],
+    ["data-message-id", 'data-role="other" data-message-id'], ["data-message-id", "data-testid"],
+    [' disabled', ' disabled title="确认"'], [' disabled', ' disabled data-testid="permission"'],
+    ["等客户确认颜色", "停止生成"], [alternative, ""], [alternative, alternative + '<button type="button">继续</button>'],
+  ]) {
+    const stale = separate.replace(...change);
+    equal(summary(hatch(stale + newest + documentTile), rootUrl), null, "an unrecognized former action remains gated " + change[1]);
+  }
   equal(summary(hatch(result), rootUrl), latestText, "the native preview contains only the text sent with a document");
   equal(run(hatch(result), rootUrl).messages.at(-1), latestText, "no document caption in card text");
   equal(summary(hatch(result + mine("继续")), rootUrl), null, "document is not a fallback for a pending question");
@@ -428,16 +450,21 @@ async function check(read, submit, preview, install) {
     "an earlier document does not suppress future replies");
   equal(summary(hatch(newest + mine("补充资料") + documentTile), rootUrl), null, "a user followed by a document");
   equal(summary(hatch(documentTile), rootUrl), null, "a document alone has no reply");
-  for (const tail of ["", mine("继续") + answer(para("新答复"))]) {
-    fixture.innerHTML = hatch(result + tail);
+  const nextReply = mine("继续") + answer(para("新答复"));
+  for (const [body, expected] of [
+    [result, latestText], [result + nextReply, bot("新答复")],
+    [result.replace("w-80", "w-auto") + nextReply, null],
+    [result.replace('tabindex="0"', "") + nextReply, null],
+  ]) {
+    fixture.innerHTML = hatch(body);
     let reads = 0;
-    const tile = fixture.querySelector('[data-testid="document-preview"]');
+    const tile = fixture.querySelector('[data-testid="file-card"]');
     for (const node of [tile, tile.querySelector("p")]) {
       for (const key of ["innerText", "textContent", "childNodes"]) {
         Object.defineProperty(node, key, { get() { reads++; throw Error("document body accessed"); } });
       }
     }
-    equal(JSON.parse(preview(new URL(rootUrl))), tail ? bot("新答复") : latestText, "omit document excerpt");
+    equal(JSON.parse(preview(new URL(rootUrl))), expected, "omit document excerpt");
     equal(reads, 0, "no document body reads");
   }
   for (const change of [
@@ -449,8 +476,10 @@ async function check(read, submit, preview, install) {
     ['data-testid', 'data-state="waiting_approval" data-testid'],
     ['data-testid', 'aria-label="授权" data-testid'],
     ['data-testid', 'title="确认" data-testid'],
-    ['document-preview', 'approval'],
-    ['document-preview', 'confirm'],
+    ['file-card', 'approval'],
+    ['file-card', 'confirm'],
+    ['file-card', 'generic-card'],
+    ['file-card', 'profile-card'],
     ['<img alt="封面">', ''],
     ['<p>', '<button type="button">确认</button><p>'],
     ['<p>', '<span role="checkbox" tabindex="0">确认授权</span><p>'],

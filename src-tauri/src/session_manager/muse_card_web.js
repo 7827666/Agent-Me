@@ -306,7 +306,7 @@
         // Muse mounts a generated document as its own non-text envelope. Its
         // thumbnail and excerpt have a button role, even for a read-only view.
         // Recognize the rendered structure, never the words in the excerpt.
-        const tile = '[role="button"][tabindex][data-testid].block.max-w-full.w-80.cursor-pointer';
+        const tile = '[role="button"][data-testid*="file" i][data-testid*="card" i]';
         function hasOtherText(node) {
           return Array.from(node.childNodes).some(child => child.nodeType === 3 ? !!child.nodeValue.trim() :
             child.nodeType === 1 && allowed(child) && hasOtherText(child));
@@ -315,7 +315,11 @@
           if (!shown(el)) continue;
           const owner = el.closest("[data-message-id],[data-hatch-message-id]");
           const parts = turns.get(owner)?.parts;
-          if (parts?.length !== 1 || parts[0] !== owner || hatchRole(el) !== "assistant" ||
+          // Reject an unfamiliar tile before the generic button check can
+          // read its excerpt. A profile-card is not a file card.
+          const kind = el.getAttribute("data-testid").replace(/([a-z])([A-Z])/g, "$1-$2");
+          if (!/(?:^|[^a-z])file/i.test(kind) || !el.matches("[tabindex].block.max-w-full.w-80.cursor-pointer") ||
+              parts?.length !== 1 || parts[0] !== owner || hatchRole(el) !== "assistant" ||
               el.matches("button,a,[aria-label],[title],[aria-haspopup],[aria-pressed],[aria-expanded]") ||
               el.closest("form,dialog,[form],[formaction],[commandfor],[popovertarget]") ||
               el.querySelector('button,a,select,summary,[tabindex],[role]:not([role="img"]):not([role="presentation"]),iframe,object,embed') ||
@@ -342,13 +346,23 @@
       if (!content) return empty;
       function closedChoice(btn) {
         if (!hatch || !root.contains(btn) || !btn.matches('button[type="button"]:disabled') ||
-            !btn.closest(".hatch-chat-groupable-bubble") || btn.closest("form,dialog") ||
+            !btn.closest(".hatch-chat-groupable-bubble") || hatchRole(btn) !== "assistant" || btn.closest("form,dialog") ||
             btn.matches("[aria-label],[title],[form],[formaction],[commandfor],[popovertarget]")) return false;
         // A previous assistant turn can keep its answered options mounted.
         // Keep the current turn and any unrelated or still enabled actions gated.
         for (let p = btn.parentElement; p && p !== root; p = p.parentElement) {
-          if (turns.has(p)) return turns.get(p).role === "assistant" && !p.contains(row) && !row.contains(p) &&
-            !!(p.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING);
+          const item = turns.get(p);
+          if (!item) continue;
+          if (p.contains(row) || row.contains(p) || !(p.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+          if (item.role === "assistant") return true;
+          // Muse can mount answered options in a separate envelope without
+          // a text paragraph. Recognize only its inactive option group. Do
+          // not infer an author for this row or make it readable as a reply.
+          return item.role === "unknown" && item.parts.length === 1 && item.parts[0] === p &&
+            p.matches("[data-message-id]") && btn.matches('[aria-disabled="true"]') &&
+            !!btn.closest(".rounded-10.flex.w-full.text-start.cursor-default") &&
+            btn.parentElement.querySelectorAll("button:disabled").length > 1 &&
+            !btn.parentElement.querySelector('button:enabled,[role="button"]:not(button)');
         }
         return false;
       }
