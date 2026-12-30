@@ -4054,6 +4054,10 @@ pub fn run() {
       window_control,
       #[cfg(any(target_os = "macos", windows))]
       muse_card::show_muse_card,
+      #[cfg(target_os = "macos")]
+      muse_card::widget::muse_widget_status,
+      #[cfg(target_os = "macos")]
+      muse_card::widget::publish_muse_widget,
       #[cfg(any(target_os = "macos", windows))]
       muse_card::publish_muse_card,
       #[cfg(any(target_os = "macos", windows))]
@@ -4137,6 +4141,10 @@ pub fn run() {
         #[cfg(desktop)]
         cleanup_tray_before_exit(app_handle);
         singbox_sidecar::shutdown_all();
+      }
+      #[cfg(target_os = "macos")]
+      if let tauri::RunEvent::Opened { ref urls } = event {
+        muse_card::widget::opened(app_handle, urls);
       }
       #[cfg(target_os = "macos")]
       if let tauri::RunEvent::Reopen { has_visible_windows, .. } = event {

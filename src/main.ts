@@ -46,6 +46,7 @@ import {
 } from "./constants/ui";
 import { renderRailPanel } from "./views/railPanel";
 import { cardPublisher, projectCard } from "./museCard/model";
+import { widgetPublisher } from "./museCard/widget";
 import { bindLocalControls, hasLocalReview, refreshLocalControls } from "./views/localControls";
 import { renderGroupsPanel } from "./views/groupsPanel";
 import { directTeamOrigin, makeTeamDraft, type TeamDraft, type TeamOrigin } from "./utils/teamwork";
@@ -931,9 +932,25 @@ systemDarkQuery.addEventListener("change", () => {
 });
 
 let snapshot: ManagerSnapshot | null = null;
+let widgetTarget: string | undefined;
 const museCard = cardPublisher(
   () => snapshot ? projectCard(snapshot, effectiveTheme()) : null,
-  (snapshot) => invoke("publish_muse_card", { snapshot }),
+  (snapshot) => {
+    const target = widgetTarget;
+    widgetTarget = undefined;
+    return invoke("publish_muse_card", { snapshot: target ? { ...snapshot, widgetTarget: target } : snapshot });
+  },
+);
+const museWidget = widgetPublisher(
+  () => snapshot, invoke, openFromMuseCard, async uuid => {
+    widgetTarget = uuid;
+    try {
+      await invoke("show_muse_card");
+    } catch {
+      widgetTarget = undefined;
+      showInlineNotice(t("无法打开 Muse 桌面卡片"));
+    }
+  },
 );
 setSoundSettingsProvider(() => snapshot?.settings ?? null);
 let hoverPrewarmTimer: number | null = null;
@@ -8639,6 +8656,7 @@ function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
   museCard.refresh();
+  museWidget.refresh();
   if (chatScrollbarDrag?.isConnected && modal.kind === lastRenderedModalKind) {
     const activeKey = snapshot.activeGroupId
       ? `group:${snapshot.activeGroupId}`
@@ -18556,11 +18574,13 @@ async function bootstrap(): Promise<void> {
     subscriptions.push(listen<T>(name, handler));
   }
   subscribe("muse-card-ready", () => museCard.ready());
-  subscribe("muse-card-closed", () => museCard.closed());
+  subscribe("muse-card-closed", () => { widgetTarget = undefined; museCard.closed(); });
+  subscribe("muse-widget-request", () => museWidget.wake());
   subscribe<string>("muse-card-open", ({ payload }) => { void openFromMuseCard(payload); });
   subscribe<ChatStreamDeltaEvent>("chat-stream-delta", (event) => {
     const evt = event.payload;
     if (!snapshot || !applyChatStreamDelta(snapshot, evt)) return;
+    if (evt.kind === "direct" && evt.providerId === "muse") museWidget.refresh();
     if (evt.kind === "direct" && evt.providerId && evt.accountUuid) {
       activeStreamingAccountKeys.set(`${evt.providerId}:${evt.accountUuid}`, Date.now() + 3000);
     }
@@ -18597,7 +18617,10 @@ async function bootstrap(): Promise<void> {
       });
     }
     snapshot.accountErrors = restErrors;
-    if (acc.providerId === "muse") museCard.refresh();
+    if (acc.providerId === "muse") {
+      museCard.refresh();
+      museWidget.refresh();
+    }
     patchRouteStates();
     scheduleMetaPatch(patch);
     if (renamedMuse && (desktopSearchQuery.trim() || musePluginPanelOpen)) scheduleCoalescedRender();
@@ -18623,6 +18646,7 @@ async function bootstrap(): Promise<void> {
     const nextSnapshot = restored;
     // Also update the card when an editing modal suppresses the main render.
     museCard.refresh();
+    museWidget.refresh();
     const prevSnapshot = snapshot;
     syncRouteChecks(nextSnapshot);
     if (
@@ -19295,6 +19319,7 @@ async function bootstrap(): Promise<void> {
     }
   }
   document.documentElement.dataset.platform = snapshot.platform;
+  museWidget.start();
   syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
   applyTheme();
   syncViewModeFromSnapshot(snapshot);

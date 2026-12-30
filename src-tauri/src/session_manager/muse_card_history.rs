@@ -98,6 +98,56 @@ fn current_chat<'a>(store: &'a AccountsStoreFile, key: &AccountKey) -> Option<&'
   })
 }
 
+#[cfg(target_os = "macos")]
+use crate::muse_card::widget::WidgetAccount;
+
+// WidgetKit never warms an account or reads a draft. Use the same identity
+// checks as the floating card, additionally excluding signed-out / expired slots.
+#[cfg(target_os = "macos")]
+impl SessionManager {
+  pub(crate) async fn widget_accounts(&self) -> Vec<WidgetAccount> {
+    let provider = ProviderId::muse();
+    if !resolve_provider(&provider).is_some_and(|p| p.info.enabled) { return vec![]; }
+    let locked = self.inner.lock().await;
+    let now = now_ms();
+    locked.store.accounts.iter().filter_map(|a| {
+      if a.provider_id != provider || a.cookie_expires_at_ms.is_some_and(|v| v > 0 && v <= now) {
+        return None;
+      }
+      let key = AccountKey { provider_id: provider.clone(), uuid: a.uuid.clone() };
+      if a.auth_state != AuthState::Authenticated || locked.store.profile_cleanup_pending(&key)
+        || locked.conflicts.iter().any(|c| c.uuid == a.uuid) { return None; }
+      Some(WidgetAccount {
+        uuid: a.uuid.clone(), created: a.created_at_ms,
+        auth: a.auth_updated_at_ms, expires: a.cookie_expires_at_ms,
+      })
+    }).collect()
+  }
+
+  pub(crate) async fn widget_last_reply(&self, app: &tauri::AppHandle, uuid: &str) -> Option<String> {
+    let key = AccountKey { provider_id: ProviderId::muse(), uuid: normalize_uuid(uuid)? };
+    {
+      let locked = self.inner.lock().await;
+      let account = verified_account(&locked, &key)?;
+      if Self::uses_native_direct_stage(account) {
+        let msg = current_chat(&locked.store, &key)?.messages.last()?;
+        return (msg.role == "assistant" && msg.status == GroupReplyStatus::Done
+          && msg.pending_approval.is_none()).then(|| msg.content.chars().take(512).collect());
+      }
+      if locked.warm_pool.get(&key)?.suspended.load(Ordering::Acquire) { return None; }
+    }
+    // muse_card_history revalidates the WebView identity, URL and account after evaluation.
+    let data = self.muse_card_history(app, uuid, 1).await.ok()?;
+    let msg = data["messages"].as_array()?.last()?;
+    // Only a complete, explicitly attributed assistant response can be
+    // archived on the desktop. Don't publish streaming/approval/draft states.
+    if msg["role"] != "assistant" || data["source"] != "web" || data["allowChoices"] != true {
+      return None;
+    }
+    Some(msg["content"].as_str()?.chars().take(512).collect())
+  }
+}
+
 // Process-local change detector, not an authorization token. Include only this Muse
 // and its current topic so activity on a different account cannot cancel a reply.
 fn direct_revision(store: &AccountsStoreFile, key: &AccountKey) -> Option<String> {

@@ -118,6 +118,8 @@ const APP_COMMANDS: &[&str] = &[
   "check_for_updates",
   "download_and_install_update",
   "window_control",
+  "muse_widget_status",
+  "publish_muse_widget",
   "show_muse_card",
   "publish_muse_card",
   "muse_card_action",
@@ -181,8 +183,36 @@ const APP_COMMANDS: &[&str] = &[
   "get_custom_reply_sound_data_url",
 ];
 
+// The host needs two WidgetCenter calls. Compile for the Cargo target (including
+// the Intel slice on Apple silicon), without requiring a separate Xcode project.
+fn build_widget_bridge() {
+  use std::{env, path::PathBuf, process::Command};
+  let source = "native/muse-widget/Host.swift";
+  println!("cargo:rerun-if-changed={source}");
+  let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+  let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+    Ok("aarch64") => "arm64",
+    Ok("x86_64") => "x86_64",
+    _ => panic!("unsupported macOS target"),
+  };
+  let sdk = Command::new("xcrun").args(["--sdk", "macosx", "--show-sdk-path"])
+    .output().expect("macOS SDK required");
+  assert!(sdk.status.success(), "cannot locate macOS SDK");
+  let sdk = String::from_utf8(sdk.stdout).unwrap();
+  let status = Command::new("xcrun").args(["--sdk", "macosx", "swiftc", "-target",
+    &format!("{arch}-apple-macosx14.0"), "-swift-version", "5", "-parse-as-library",
+    "-module-name", "MuseWidgetHost", "-emit-library", "-static", source, "-o"])
+    .arg(out.join("libMuseWidgetHost.a")).status().expect("swiftc required");
+  assert!(status.success(), "failed to build WidgetKit host bridge");
+  println!("cargo:rustc-link-search=native={}", out.display());
+  println!("cargo:rustc-link-search=native={}/usr/lib/swift", sdk.trim());
+  println!("cargo:rustc-link-lib=static=MuseWidgetHost");
+  println!("cargo:rustc-link-lib=framework=WidgetKit");
+}
+
 fn main() {
   if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+    build_widget_bridge();
     println!("cargo:rerun-if-changed=native/muse_card_speech.m");
     println!("cargo:rerun-if-changed=Info.plist");
     cc::Build::new()

@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Webview};
 use url::Url;
 
+#[cfg(target_os = "macos")]
+#[path = "muse_card/widget.rs"]
+pub(crate) mod widget;
+
 pub(crate) const CARD: &str = "muse-card";
 const MANAGER: &str = "manager";
 const WIDTH: f64 = 344.;
@@ -46,6 +50,8 @@ pub(crate) struct CardSnapshot {
   language: String,
   theme: String,
   active_uuid: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  widget_target: Option<String>,
   sessions: Vec<CardSession>,
 }
 

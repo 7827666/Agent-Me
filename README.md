@@ -15,6 +15,10 @@
 ## 核心特性
 
 ### 1. 现代桌面工作台与左侧平台收纳
+- **Muse 原生小组件（macOS 14 及以上）** 首次启动包含扩展的 AgentMe 后，右击桌面空白处，选择「编辑小组件」，搜索 `AgentMe`，添加中号的「Muse · AgentMe」。使用旧版时请先从菜单栏退出。
+  - 左侧最多显示一个主会话和三个副头像。小头像可切换组件显示的会话，大头像和正文进入主客户端。「快捷回复」唤起下方的浮窗，在那里选择选项或用语音派任务。点组件本身不会发送消息或开始录音。
+  - 添加后，AgentMe 才会在本机专用缓存中保存头像、名称、额度、重置时间、地区和主会话最近一条已完成回复的摘要。摘要最多 120 字，部分内容会隐藏。组件不会为了取消息而唤醒休眠的网页。
+  - 刷新时机由 macOS 安排，退出客户端后仍可能看到上次的内容。分享屏幕时请注意保护隐私。移除最后一个组件后，AgentMe 下次检测到时会清除专用缓存。
 - **Muse 桌面卡片（macOS、Windows）** 打开「消息」，点击搜索框下方的「桌面卡片」。侧栏收起时，按 `⌘K` 或 `Ctrl+K` 搜索「卡片」，也可以右击菜单栏或托盘图标选择「Muse 桌面卡片」。
   - 点击小头像只切换卡片里的会话，点击大头像进入主窗口。悬停查看剩余额度、重置时间和节点。卡片默认不置顶，可点图钉置顶。
   - 长消息可滚动阅读。点「3 个选项」只跳转，点具体选项直接回复。语音默认「立即发」，可切到「先确认」核对收件人和文字。需要系统语音识别支持和麦克风权限。
@@ -105,6 +109,19 @@ npm run tauri -- build --config src-tauri/tauri.desktop.conf.json
 ### Muse 桌面卡片回归
 
 在项目根目录运行 `node scripts/test-muse-card-entry.mjs`，用模拟数据验证主窗口的开启按钮、窄栏布局和命令面板。运行 `node scripts/test-muse-card-interactions.mjs`、`node scripts/test-muse-card-send-mode.mjs` 和 `node scripts/test-muse-card-web.mjs` 检查会话切换、长选项和发送边界。可用 `CHROME_BIN` 指定本机 Chrome 或 Chromium。这些测试不会使用真实账号、录音或发送消息。macOS 的语音权限需在打包后的应用中验证。
+
+### 验证 macOS 小组件
+
+macOS 构建需要 `xcrun`、Swift 编译器和 macOS 14 或更新的 SDK。打包会自动构建并嵌入 `Contents/PlugIns/MuseWidget.appex`。开发服务器不会向系统注册扩展。运行以下命令检查数据投影、时间线以及实际安装包。
+
+```bash
+node scripts/test-muse-widget.mjs
+xcrun swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" src-tauri/native/muse-widget/Presentation.swift scripts/test-muse-widget.swift -o /tmp/agentme-widget-test
+/tmp/agentme-widget-test
+node scripts/check-muse-widget.mjs "src-tauri/target/release/bundle/macos/AgentMe.app"
+```
+
+通用包检查时在最后一条命令末尾加 `--universal` 并传入对应的应用路径。手工合并架构时分别签名 `mihomo`、`xray`，最后签名外层应用。递归强制重签会清除扩展沙盒权限。可用 `codesign --verify --deep --strict` 递归验证签名。首次试用时从系统组件库添加，分别检查未登录、消息、额度、切换和移除后的行为。
 
 ### 本地性能回归
 

@@ -14,6 +14,10 @@ Cross-platform (macOS / Windows / Android / iOS) multi-account AI isolation cock
 
 ## Key Features
 
+- **Muse widget for macOS 14 or later**. Quit any older version and open the app containing the extension once. Right-click the desktop, select **Edit Widgets**, search for `AgentMe`, and add the medium **Muse · AgentMe** widget.
+  - Select one of up to three small portraits to change the featured Muse. The large portrait and message open the full session. **Quick reply** opens the floating card for choices and voice tasks. A widget click never sends a message or starts recording.
+  - Once added, the widget uses a private local cache of display names, portraits, quotas, resets, regions, and up to 120 characters from the featured session’s latest completed reply. Some previews are withheld. The widget leaves suspended web sessions asleep.
+  - macOS schedules refreshes. The last snapshot may stay visible after you quit, including during screen sharing. When AgentMe next detects removal of the last widget it deletes the cache.
 - **Muse desktop card for macOS and Windows**. In **Messages**, select **Muse card** below the search box. With the sidebar hidden, press `⌘K` or `Ctrl+K` and search for “Muse card”, or right-click the tray icon and choose **Muse Desktop Card**.
   - Select a small avatar to switch the card. Select the large avatar to open the conversation in the main window. Hover over the icons to see quota, reset time and route. The pin keeps the card on top.
   - Scroll to read long replies. Jumping to the choices only moves the view. Selecting an answer sends it immediately. Dictation defaults to **Auto**. Select **Review** to check the recipient and transcript before sending. Dictation requires microphone access and system speech recognition.
@@ -68,6 +72,8 @@ npm run tauri -- build --config src-tauri/tauri.desktop.conf.json
 See the [local regression checks](README.md#本地性能回归) for the synthetic routing, collaboration, permission and WebKit tests. Run `node scripts/benchmark-storage.mjs` with Node 22.13+ to compare whole-file JSON, paged JSON and SQLite with synthetic accounts and messages. The app retains its JSON store.
 
 ---
+
+The macOS build needs `xcrun`, Swift and a macOS 14 or newer SDK. Packaging embeds the universal WidgetKit extension in `Contents/PlugIns`. Launch the packaged app to register it. Run `node scripts/test-muse-widget.mjs` and `node scripts/check-muse-widget.mjs /path/to/AgentMe.app` to check the projection and bundle. Append `--universal` to verify a universal host. When combining architectures sign the changed sidecars and then the app. Recursive forced signing removes the extension’s sandbox entitlements.
 
 ## Acknowledgements & License
 

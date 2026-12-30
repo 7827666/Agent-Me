@@ -23,6 +23,7 @@ export interface CardSnapshot {
   language: AppLanguage;
   theme: "light" | "dark";
   activeUuid: string | null;
+  widgetTarget?: string;
   sessions: CardSession[];
 }
 

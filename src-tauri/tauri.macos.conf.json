@@ -1,0 +1,13 @@
+{
+  "build": {
+    "beforeBundleCommand": "node scripts/build-muse-widget.mjs"
+  },
+  "bundle": {
+    "macOS": {
+      "signingIdentity": "-",
+      "files": {
+        "PlugIns/MuseWidget.appex": "target/widget/MuseWidget.appex"
+      }
+    }
+  }
+}

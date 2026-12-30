@@ -406,7 +406,8 @@ export function mountCard(root: HTMLElement, dispatch: Dispatch, service: CardSe
       }
       sessions = new Map(data.sessions.map(s => [s.uuid, s]));
       for (const uuid of firstSeen.keys()) if (!sessions.has(uuid)) firstSeen.delete(uuid);
-      const next = reconcileSlots(selected, data);
+      const slots = reconcileSlots(selected, data);
+      const next = data.widgetTarget ? promote(slots, data.widgetTarget) : slots;
       if (next[0] !== selected[0]) stopMotion();
       selected = next;
       refreshAge();
