@@ -293,12 +293,44 @@
     const unfinished = ["streaming", "generating", "sending", "queued", "waiting_approval", "waiting-approval"]
       .flatMap(s => ['[data-state="' + s + '" i]', '[data-status="' + s + '" i]']).join(",");
     const latestRow = Array.from(rows).at(-1);
-    const inProgress = latestRow?.closest(unfinished) || Array.from(root.querySelectorAll(unfinished)).some(mounted);
+    const inProgress = latestRow?.closest(unfinished) ||
+      Array.from(root.querySelectorAll(unfinished)).some(el => mounted(el) || (widget && shown(el)));
 
-    // Only the last mounted turn may be published. Never fall through to an
-    // older message, inspect a draft, or include the rest of the transcript.
+    // Only the current completed answer may be published. Do not walk back
+    // through unanswered questions or expose an editor or document's contents.
     if (widget) {
-      const row = latestRow;
+      const editable = 'input,textarea,[contenteditable],[role="textbox"],[class*="draft" i],[data-testid*="draft" i]';
+      const documentTiles = new Set();
+      let row = latestRow;
+      if (hatch) {
+        // Muse mounts a generated document as its own non-text envelope. Its
+        // thumbnail and excerpt have a button role, even for a read-only view.
+        // Recognize the rendered structure, never the words in the excerpt.
+        const tile = '[role="button"][tabindex][data-testid].block.max-w-full.w-80.cursor-pointer';
+        function hasOtherText(node) {
+          return Array.from(node.childNodes).some(child => child.nodeType === 3 ? !!child.nodeValue.trim() :
+            child.nodeType === 1 && allowed(child) && hasOtherText(child));
+        }
+        for (const el of root.querySelectorAll(tile)) {
+          if (!shown(el)) continue;
+          const owner = el.closest("[data-message-id],[data-hatch-message-id]");
+          const parts = turns.get(owner)?.parts;
+          if (parts?.length !== 1 || parts[0] !== owner || hatchRole(el) !== "assistant" ||
+              el.matches("button,a,[aria-label],[title],[aria-haspopup],[aria-pressed],[aria-expanded]") ||
+              el.closest("form,dialog,[form],[formaction],[commandfor],[popovertarget]") ||
+              el.querySelector('button,a,select,summary,[tabindex],[role]:not([role="img"]):not([role="presentation"]),iframe,object,embed') ||
+              owner.querySelector([paragraph, mine, editable, unfinished, "[data-private],[data-sensitive]"].join(",")) ||
+              owner.querySelectorAll(tile).length !== 1 || hasOtherText(owner) ||
+              !el.querySelector("img") || !el.querySelector(".pointer-events-none") ||
+              !el.querySelector(".truncate") || !el.querySelector("p")) return empty;
+          documentTiles.add(el);
+          if (owner === latestRow) {
+            const text = Array.from(rows).at(-2);
+            if (!text || !turns.get(text)?.parts.some(part => part.matches(paragraph))) return empty;
+            row = text;
+          }
+        }
+      }
       if (!row || !mounted(row) || lists.length > 1 || (main && lists.length !== localLists.length) ||
           speaker(row) !== "assistant" || (!hatch && !explicitAssistant(row)) ||
           (hatch && (hatchRole(row) !== "assistant" || row.querySelector("[data-private],[data-sensitive]"))) ||
@@ -308,7 +340,18 @@
           Array.from(document.querySelectorAll(blocked)).some(shown)) return empty;
       const { content } = readText(row);
       if (!content) return empty;
-      const editable = 'input,textarea,[contenteditable],[role="textbox"],[class*="draft" i],[data-testid*="draft" i]';
+      function closedChoice(btn) {
+        if (!hatch || !root.contains(btn) || !btn.matches('button[type="button"]:disabled') ||
+            !btn.closest(".hatch-chat-groupable-bubble") || btn.closest("form,dialog") ||
+            btn.matches("[aria-label],[title],[form],[formaction],[commandfor],[popovertarget]")) return false;
+        // A previous assistant turn can keep its answered options mounted.
+        // Keep the current turn and any unrelated or still enabled actions gated.
+        for (let p = btn.parentElement; p && p !== root; p = p.parentElement) {
+          if (turns.has(p)) return turns.get(p).role === "assistant" && !p.contains(row) && !row.contains(p) &&
+            !!(p.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING);
+        }
+        return false;
+      }
       // A literal “确认” in a reply's own answer choices is not by itself
       // an approval. Ambiguous controls, dialogs and permissions still block.
       function inlineChoice(btn, labels) {
@@ -324,9 +367,12 @@
       }
       for (const btn of document.querySelectorAll('button,[role="button"]')) {
         if (!shown(btn) || btn.closest(editable) || btn.querySelector(editable)) continue;
+        if (blockingAction.test(btn.getAttribute("data-testid"))) return empty;
+        if (documentTiles.has(btn)) continue;
         const labels = [btn.getAttribute("aria-label"), btn.getAttribute("title"), btn.innerText].filter(Boolean);
-        if (blockingAction.test(btn.getAttribute("data-testid")) ||
-            (labels.some(s => blockingAction.test(s)) && !inlineChoice(btn, labels))) return empty;
+        if (!labels.some(s => blockingAction.test(s))) continue;
+        if (closedChoice(btn) && !/stop|cancel generation|停止|中止/i.test(btn.innerText)) continue;
+        if (!inlineChoice(btn, labels)) return empty;
       }
       return JSON.stringify({ role: "assistant", content: Array.from(content).slice(0, 512).join("") });
     }

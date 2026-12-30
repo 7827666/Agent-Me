@@ -386,6 +386,84 @@ async function check(read, submit, preview, install) {
   }
   equal(summary(hatch(rows + answer(para("密码：") + para("12345"))), rootUrl), null, "no partial sensitive preview");
   equal(summary(hatch(rows + '<div data-hatch-approval-surface="panel">' + second + '</div>'), rootUrl), null, "approval panel");
+  // Closed choices remain mounted in the same log after later messages arrive.
+  // Their text must not decide whether the latest reply can be previewed.
+  const closedChoice = '<button type="button" disabled class="rounded-10 flex w-full text-start cursor-default">' +
+    '把初稿先保存，等客户确认颜色再安排打样</button>';
+  const earlier = '<div data-message-id="earlier" class="flex flex-col">' +
+    '<div class="hatch-chat-groupable-bubble">' + para("如何安排？") + closedChoice + '</div></div>';
+  const newest = mine("还有哪些步骤？") + answer(para("先量尺寸。") + para("再打样。") + para("核对效果。") + para("最后交付。"));
+  const latestText = bot("先量尺寸。\n再打样。\n核对效果。\n最后交付。");
+  equal(summary(hatch(earlier + newest), rootUrl), latestText, "a closed past choice is not a pending approval");
+  equal(summary(hatch(newest + answer(para("待处理") + closedChoice)), rootUrl), null,
+    "a disabled control in the latest turn still blocks");
+  equal(summary(hatch(earlier.replace(" disabled", "") + newest), rootUrl), null,
+    "a live confirmation still blocks");
+  equal(summary(hatch(earlier.replace(" disabled", ' aria-disabled="true"') + newest), rootUrl), null,
+    "an aria label alone does not disable a live action");
+  equal(summary(hatch(earlier.replace(" disabled", ' disabled data-testid="approve"') + newest), rootUrl), null,
+    "an explicit approval control takes precedence");
+  equal(summary(hatch(earlier.replace(" disabled", ' disabled data-state="waiting_approval"') + newest), rootUrl), null,
+    "a pending approval inside a disabled control is not a settled choice");
+  equal(summary(hatch(earlier.replace(" disabled", ' disabled aria-label="批准"') + newest), rootUrl), null,
+    "a named approval action is not an old choice");
+  equal(summary(hatch(earlier.replace("等客户确认颜色", "停止生成") + newest), rootUrl), null, "stop is not a choice");
+  equal(summary(hatch(closedChoice + newest), rootUrl), null, "unrelated controls in the chat are not old options");
+  equal(summary(hatch(mine("说明" + closedChoice) + newest), rootUrl), null, "do not infer options in a user message");
+  equal(summary(hatch(earlier + newest) + closedChoice, rootUrl), null, "an action outside the log still blocks");
+  equal(summary(hatch(earlier + newest + '<button>允许</button>'), rootUrl), null, "live permission after old options");
+  equal(summary(hatch(earlier + newest + mine("再等等")), rootUrl), null, "new question supersedes previous answer");
+  // A published document is a separate, non-text item after the reply. Its
+  // visual preview contains a long excerpt, which can include action words.
+  const documentTile = '<div data-message-id="result"><div class="flex flex-col">' +
+    '<div role="button" tabindex="0" data-testid="document-preview" class="block max-w-full w-80 cursor-pointer">' +
+    '<div class="pointer-events-none overflow-hidden"><div class="aspect-video"><img alt="封面"></div>' +
+    '<span class="truncate">交付说明</span><p>文件里提及确认时间和授权范围。</p></div></div>' +
+    '<button>更多</button></div></div>';
+  const result = earlier + newest + documentTile;
+  equal(summary(hatch(result), rootUrl), latestText, "the native preview contains only the text sent with a document");
+  equal(run(hatch(result), rootUrl).messages.at(-1), latestText, "no document caption in card text");
+  equal(summary(hatch(result + mine("继续")), rootUrl), null, "document is not a fallback for a pending question");
+  equal(summary(hatch(result + mine("继续") + answer(para("好了"))), rootUrl), bot("好了"),
+    "an earlier document does not suppress future replies");
+  equal(summary(hatch(newest + mine("补充资料") + documentTile), rootUrl), null, "a user followed by a document");
+  equal(summary(hatch(documentTile), rootUrl), null, "a document alone has no reply");
+  for (const tail of ["", mine("继续") + answer(para("新答复"))]) {
+    fixture.innerHTML = hatch(result + tail);
+    let reads = 0;
+    const tile = fixture.querySelector('[data-testid="document-preview"]');
+    for (const node of [tile, tile.querySelector("p")]) {
+      for (const key of ["innerText", "textContent", "childNodes"]) {
+        Object.defineProperty(node, key, { get() { reads++; throw Error("document body accessed"); } });
+      }
+    }
+    equal(JSON.parse(preview(new URL(rootUrl))), tail ? bot("新答复") : latestText, "omit document excerpt");
+    equal(reads, 0, "no document body reads");
+  }
+  for (const change of [
+    ['data-message-id', 'data-sender="user" data-message-id'],
+    ['data-message-id', 'data-sender="tool" data-message-id'],
+    ['data-message-id', 'data-private data-message-id'],
+    ['data-message-id', 'data-state="streaming" data-message-id'],
+    ['data-message-id', 'data-hatch-approval-surface="dialog" data-message-id'],
+    ['data-testid', 'data-state="waiting_approval" data-testid'],
+    ['data-testid', 'aria-label="授权" data-testid'],
+    ['data-testid', 'title="确认" data-testid'],
+    ['document-preview', 'approval'],
+    ['document-preview', 'confirm'],
+    ['<img alt="封面">', ''],
+    ['<p>', '<button type="button">确认</button><p>'],
+    ['<p>', '<span role="checkbox" tabindex="0">确认授权</span><p>'],
+    ['<p>', '<select><option>允许</option></select><p>'],
+    ['<p>', '<textarea>草稿</textarea><p>'],
+    ['<p>', '<span data-sensitive>私密</span><p>'],
+    ['<button>更多', '<div data-sender="user">又问</div><button>更多'],
+    ['<button>更多', '<div data-sender="tool">工具播报</div><button>更多'],
+    ['<button>更多', '<div data-role="assistant">新内容</div><button>更多'],
+    ['<button>更多', '<div>未识别的新内容</div><button>更多'],
+    ['更多', '拒绝'],
+  ]) equal(summary(hatch(newest + documentTile.replace(...change)), rootUrl), null,
+    "an ambiguous, private or actionable item still blocks " + change[1]);
   // Keep the same live log mounted, as in a WebView after the user sends.
   fixture.innerHTML = layout(hatch(rows));
   const log = fixture.querySelector('[role="log"]');
