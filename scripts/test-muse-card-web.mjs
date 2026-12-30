@@ -9,7 +9,7 @@ const send = readFileSync(new URL("../src-tauri/src/session_manager/muse_card_we
 assert.doesNotMatch(probe + send, /\b(?:fetch|XMLHttpRequest|WebSocket|localStorage|sessionStorage|postMessage|sendBeacon|innerHTML|href|cookieStore|KeyboardEvent|setTimeout|setInterval)\b/);
 assert.doesNotMatch(probe, /document\.(?:body|cookie)|\.(?:click|focus|scrollIntoView|dispatchEvent|setAttribute|appendChild|remove)\s*\(/);
 
-function check(read, submit) {
+function check(read, submit, preview) {
   let checks = 0;
   const equal = (got, want, label) => {
     if (JSON.stringify(got) !== JSON.stringify(want)) {
@@ -154,6 +154,11 @@ function check(read, submit) {
   clean.f.querySelector("section").lastElementChild.insertAdjacentHTML("afterbegin", '<a>风险</a>');
   equal(clean.attempt(cleanState.revision), false, "lossy rendering invalidates previous choices");
   equal(clean.events, [], "no input for stale choices");
+  for (const marker of ['data-status="streaming"', 'data-state="generating"', 'data-status="waiting_approval"']) {
+    const pending = chat({ extra: '<div ' + marker + '>' + bubble(options) + '</div>' }).current();
+    equal([pending.messages.at(-1).content, pending.canSend, pending.allowChoices],
+      [options, false, false], "unfinished reply remains readable without actions " + marker);
+  }
   const unrelated = '<section role="log"><article data-role="assistant">你选哪个？<br>A. 周报<br>B. 新闻</article></section>';
   const mixed = chat();
   const prior = mixed.current();
@@ -270,13 +275,112 @@ function check(read, submit) {
   equal(page.result(pending), { sent: false, draft: true }, "uncertain submission warns of draft");
   page.box.value = "";
   equal(page.attempt(pending), false, "never retry after click exception");
+
+  // The desktop summary can read a completed reply even when the card cannot send.
+  // It must never inspect a draft or return an earlier turn as the latest one.
+  const fixture = document.getElementById("fixture");
+  const summary = (html, url = "https://muse.ai/chat/1") => {
+    fixture.innerHTML = html;
+    const mutations = new MutationObserver(() => {});
+    mutations.observe(fixture, { attributes: true, subtree: true, childList: true, characterData: true });
+    const result = JSON.parse(preview(new URL(url)));
+    equal(mutations.takeRecords().length, 0, "widget never changes the page");
+    mutations.disconnect();
+    return result;
+  };
+  const thread = (html, controls = "") => main(list(bubble("旧消息") + bubble("问", "user") + html) + controls);
+  equal(summary(transcript), bot("答"), "read-only reply without a composer");
+  equal(summary(list(bubble("仅供查看"))), bot("仅供查看"), "dedicated feed without a main");
+  equal(summary(main(nested)), bot("甲乙\n丙\n丁"), "last bubble in a multi-author turn");
+  equal(summary(thread(bubble("答<button>复制</button><time>12:20</time>"))), bot("答"), "skip controls");
+  for (const row of [
+    '<div data-sender="assistant">答</div>',
+    '<div data-message-id="a" data-sender="assistant">答</div>',
+    '<div data-message-id="a"><span data-sender="assistant">答</span></div>',
+    '<div data-role="model" data-status="done">答</div>',
+    '<div data-state="completed" data-sender="muse">答</div>',
+    '<div data-sender="assistant"><span data-testid="message-bubble">答</span></div>',
+  ]) equal(summary(thread(row)), bot("答"), "explicit widget speaker " + row);
+  equal(summary('<div data-sender="assistant">答</div>'), null, "a speaker alone does not identify a transcript");
+  equal(run(thread('<div data-sender="assistant">答</div>')).messages.at(-1), user("问"),
+    "widget-specific boundaries never change the card transcript");
+  for (const tail of [
+    '<div data-sender="user">提问</div>', '<div data-sender="self">提问</div>',
+    '<div data-sender="unknown">未知来源</div>', '<div data-state="streaming">生成中</div>',
+  ]) equal(summary(thread(bubble("旧答") + tail)), null, "do not fall back to a stale reply " + tail);
+  for (const status of ["streaming", "generating", "waiting_approval", "waiting-approval"]) {
+    for (const attr of ["data-status", "data-state"]) {
+      const busy = '<div ' + attr + '="' + status + '">';
+      equal(summary(thread(busy + bubble("答") + "</div>")), null, "unfinished container " + busy);
+      equal(summary(thread(bubble(busy + "答</div>"))), null, "unfinished fragment " + busy);
+    }
+  }
+  const choices = '<div class="choices"><button type="button">确认</button><button type="button">换一个</button></div>';
+  equal(summary(thread(bubble("哪个标题更合适？" + choices))), bot("哪个标题更合适？"), "inline answer choices");
+  equal(summary(thread(bubble("答"), choices)), null, "a confirm button outside the reply still blocks");
+  equal(summary(thread(bubble("请求授权访问目录" + choices))), null, "an authorization prompt is not an answer choice");
+  equal(summary(thread(bubble("确认删除文件？" + choices))), null, "destructive confirmation");
+  equal(summary(thread(bubble("答" + choices.replace("确认", "确认授权")))), null, "permission action in choices");
+  equal(summary(thread(bubble("答" + choices.replace("button\"", "submit\"")))), null, "submit action in choices");
+  equal(summary(thread(bubble("答" + choices.replace("换一个", "取消")))), null, "confirm and cancel pair");
+  equal(summary(thread(bubble("答<button>确认</button>"))), null, "ambiguous confirmation");
+  equal(chat({ extra: bubble("哪个标题更合适？" + choices) }).current().canSend, false, "card send remains locked");
+  equal(summary(thread(bubble('<p>参考<a href="https://example.invalid/">这本书</a></p>' +
+    '<pre><code>not shared</code></pre><p>明天再看</p>'))), bot("参考这本书\n[代码]\n明天再看"),
+    "keep the surrounding paragraphs, never the link address or code");
+  equal(summary(thread(bubble('普通<a href="#ref">https://example.invalid/</a><a>无地址</a>' +
+    '<span hidden>不要显示</span><script type="text/plain">private<\/script>'))), bot("普通无地址"), "visible anchor text only");
+  equal(summary(thread(bubble("请读 [资料](https://example.invalid/read) 再答"))), bot("请读 资料 再答"), "Markdown link");
+  equal(summary(thread(bubble("请读 <a>https://<span>example.invalid/read</span></a> 再答"))),
+    bot("请读  再答"), "a formatted address is still an address");
+  equal(summary(thread(bubble("开头\n~~~js\nredacted()\n~~~\n结尾"))),
+    bot("开头\n[代码]\n结尾"), "literal Markdown code block");
+  equal(summary(thread(bubble("🙂".repeat(550)))), bot("🙂".repeat(512)), "bound the widget payload by code point");
+  equal(summary(main(list(bubble("旧回复") + '<div data-role="assistant" data-private>不显示</div>'))), null,
+    "do not fall back when the last turn is private");
+  for (const text of ["密码：\nDemo-Only!", "<p>API key:</p><p>fixture-value</p>",
+    "前文<br>验证码<br>1234", "示例\npassword=fixture-value\n后文"]) {
+    equal(summary(thread(bubble(text))), null, "a sensitive line suppresses the whole widget reply");
+  }
+  for (const editor of ["textarea", "div"]) {
+    const draft = chat({ initial: "private draft", editor });
+    let reads = 0;
+    for (const key of ["value", "childNodes", "innerText", "textContent"]) {
+      Object.defineProperty(draft.box, key, { get() { reads++; throw Error("draft accessed"); } });
+    }
+    equal([JSON.parse(preview(draft.location)), reads, draft.events], [bot("请选择"), 0, []], "ignore draft " + editor);
+  }
+  for (const config of [
+    [bubble("等待", "user")], [bubble("未知", "other")], ['<div class="assistant message-bubble">猜测</div>'],
+    [bubble('<span data-private>私密内容</span>')], [bubble("https://example.invalid/")],
+    [bubble('<div data-streaming="true">未完成</div>')], [bubble("中间态"), '<button aria-label="Stop generating"></button>'],
+    [bubble("中间态"), '<div data-testid="approval">审批</div>'], [bubble("中间态"), '<button>允许</button>'],
+    [bubble("中间态"), '<div aria-busy="true">生成中</div>'], [bubble("中间态"), '<dialog open>确认</dialog>'],
+    [bubble("中间态"), list(bubble("另一窗口"))], [bubble("中间态"), unrelated],
+    ['<div data-role="user">' + bubble("歧义") + "</div>"],
+    ['<div data-role="user" data-message-author-role="assistant">歧义</div>'],
+    ['<div data-sender="assistant">答<span data-sender="user">提问</span></div>'],
+    [bubble('答<a data-sender="user">提问</a>')],
+    [bubble('答<a><span data-role="human">提问</span></a>')],
+    ['<div data-sender="user"><div data-sender="assistant">答</div></div>'],
+  ]) equal(summary(thread(...config)), null, "unavailable widget tail " + JSON.stringify(config));
+  equal(summary(transcript + main(list(bubble("另一窗口")))), null, "widget rejects multiple main panes");
+  equal(summary(transcript, "https://muse.ai/settings"), null, "never read a settings page");
+  equal(summary(transcript, "https://muse.ai.invalid/chat"), null, "never read an untrusted origin");
+  for (const [name, value] of [["__maamWebReplyTracker", { pending: true }], ["__maamGroupJobs", { busy: true }]]) {
+    window[name] = value;
+    equal(summary(transcript), null, "pending chat " + name);
+    delete window[name];
+  }
   return checks;
 }
 
 const html = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" ' +
   'content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'">' +
   '<div id="fixture"></div><output></output><script>try {' +
-  'const n = (' + check.toString() + ')(function(location){return (\n' + probe + '\n)},' + send + ');' +
+  'const read = function(location){return (\n' + probe + '\n(false))};' +
+  'const widget = function(location){return (\n' + probe + '\n(true))};' +
+  'const n = (' + check.toString() + ')(read,' + send + ',widget);' +
   'document.querySelector("output").textContent="passed "+n;' +
   '} catch(e) {document.querySelector("output").textContent="failed "+e.message;}</script>';
 await runCardFixture("Muse card web transcript", html);

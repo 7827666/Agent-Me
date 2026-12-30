@@ -13,11 +13,19 @@ function setup(platform, language, listWidth, railVisible) {
     groupChats: [], externalAgents: [], cueDirectChats: [], proxyPools: [],
     settings: { language, updateCheckEnabled: false },
   };
-  const calls = [];
+  const calls = [], listeners = new Map();
+  // Start beyond the display cap, where two different replies both show 99+.
+  if (platform === "windows") {
+    state.accounts.push({ providerId: "muse", uuid: "sample", alias: "Example", authState: "authenticated" });
+    localStorage.setItem("maam_unread_counts_v1", JSON.stringify({ "acc:muse:sample": 100 }));
+  }
+  calls.emit = (event, payload) => listeners.get(event)({payload});
   window.__TAURI_INTERNALS__ = {
-    transformCallback: () => 1,
+    transformCallback: cb => cb,
     async invoke(command, args) {
       calls.push(command);
+      if (command === "plugin:event|listen") return listeners.set(args.event, args.handler);
+      if (command === "publish_muse_card") calls.session = args.snapshot.sessions[0];
       if (command === "get_manager_state") return structuredClone(state);
       if (command === "set_modal_active") return { ...state, modalActive: args.active };
       return null;
@@ -77,6 +85,32 @@ async function test(calls, platform, language, listWidth, railVisible) {
   }
   check(!calls.some(c => ["switch_account", "dictate_muse_card", "send_muse_card_reply"].includes(c)),
     "opening the card must not switch the client or send anything");
+  if (platform === "windows") {
+    const count = () => JSON.parse(localStorage.getItem("maam_unread_counts_v1"))["acc:muse:sample"] ?? 0;
+    const incoming = () => calls.emit("ai-reply-notify", {kind:"direct", providerId:"muse", accountUuid:"sample"});
+    const viewed = ({uuid, unreadVersion}) => calls.emit("muse-card-viewed",
+      unreadVersion ? {uuid, unreadVersion} : uuid);
+    calls.emit("muse-card-ready");
+    await wait(() => calls.session?.unread === 100);
+    const old = calls.session;
+    incoming();
+    check(count() === 101, "new reply arrived before a new card snapshot");
+    viewed(old);
+    check(count() === 101, "stale 99+ receipt cleared a later reply");
+    await wait(() => calls.session.unreadVersion !== old.unreadVersion);
+    check(calls.session.unread === 100 && !!calls.session.unreadVersion, "republish when only the unread version changes");
+    viewed({uuid:"sample"});
+    check(count() === 101, "ignore unversioned receipts");
+    viewed(calls.session);
+    check(!count(), "current receipt clears its unread");
+    incoming();
+    await wait(() => calls.session.unread === 1);
+    const one = calls.session;
+    viewed(one);
+    incoming();
+    viewed(one);
+    check(count() === 1, "a read followed by another reply must invalidate a same-count receipt");
+  }
   return checks;
 }
 

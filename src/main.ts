@@ -193,6 +193,7 @@ import {
   clearUnreadForActiveSelection as clearUnreadForActiveSelectionBase,
   clearUnreadForTarget,
   getUnreadCount,
+  getUnreadVersion,
   incrementUnreadForTarget,
   renderUnreadBadgeHtml,
   totalUnreadCount,
@@ -934,7 +935,9 @@ systemDarkQuery.addEventListener("change", () => {
 let snapshot: ManagerSnapshot | null = null;
 let widgetTarget: string | undefined;
 const museCard = cardPublisher(
-  () => snapshot ? projectCard(snapshot, effectiveTheme()) : null,
+  () => snapshot ? projectCard(snapshot, effectiveTheme(),
+    uuid => getUnreadCount(unreadKeyForAccount("muse", uuid)),
+    uuid => getUnreadVersion(unreadKeyForAccount("muse", uuid))) : null,
   (snapshot) => {
     const target = widgetTarget;
     widgetTarget = undefined;
@@ -943,11 +946,16 @@ const museCard = cardPublisher(
 );
 const museWidget = widgetPublisher(
   () => snapshot, invoke, openFromMuseCard, async uuid => {
+    // Pause routine snapshot sends until the native window has expanded and
+    // requested its first snapshot. Otherwise a quota refresh can consume the
+    // target while the folded window is still rejecting history requests.
+    museCard.closed();
     widgetTarget = uuid;
     try {
-      await invoke("show_muse_card");
+      await invoke("show_muse_card", { fromWidget: true });
     } catch {
       widgetTarget = undefined;
+      museCard.ready();
       showInlineNotice(t("无法打开 Muse 桌面卡片"));
     }
   },
@@ -18576,6 +18584,14 @@ async function bootstrap(): Promise<void> {
   subscribe("muse-card-ready", () => museCard.ready());
   subscribe("muse-card-closed", () => { widgetTarget = undefined; museCard.closed(); });
   subscribe("muse-widget-request", () => museWidget.wake());
+  subscribe<{uuid: string; unreadVersion: string}>("muse-card-viewed", ({ payload }) => {
+    if (!payload?.unreadVersion || !snapshot?.accounts.some(a => a.providerId === "muse" && a.uuid === payload.uuid)) return;
+    const key = unreadKeyForAccount("muse", payload.uuid);
+    if (getUnreadVersion(key) === payload.unreadVersion && clearUnreadForTarget(key)) {
+      museCard.refresh();
+      rerenderPreservingScroll();
+    }
+  });
   subscribe<string>("muse-card-open", ({ payload }) => { void openFromMuseCard(payload); });
   subscribe<ChatStreamDeltaEvent>("chat-stream-delta", (event) => {
     const evt = event.payload;
@@ -18834,6 +18850,7 @@ async function bootstrap(): Promise<void> {
           rerenderPreservingScroll();
         } else if (p.kind === "direct" && p.providerId && p.accountUuid) {
           incrementUnreadForTarget(unreadKeyForAccount(p.providerId, p.accountUuid));
+          if (p.providerId === "muse") museCard.refresh();
           rerenderPreservingScroll();
         }
       }

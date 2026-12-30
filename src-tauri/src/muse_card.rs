@@ -2,8 +2,11 @@
 use crate::session_manager::SessionManager;
 use std::sync::Arc;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, Webview};
+use tauri::{AppHandle, Emitter, Manager, Webview, WebviewWindow};
 use url::Url;
+
+#[path = "muse_card/fold.rs"]
+mod fold;
 
 #[cfg(target_os = "macos")]
 #[path = "muse_card/widget.rs"]
@@ -16,7 +19,23 @@ const HEIGHT: f64 = 164.;
 #[cfg(target_os = "macos")]
 const CORNER_RADIUS: f64 = 20.;
 static LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// Serializes tray/manager opens, pin changes and fold transitions. A saved
+// layout belongs only to the current, collapsed window.
+static CARD_LAYOUT: tokio::sync::Mutex<Option<fold::Layout>> = tokio::sync::Mutex::const_new(None);
+static USER_TASKS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+pub(crate) fn is_live() -> bool {
+  LIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// Reserve a user task before releasing the layout lock. A fold request
+// fails fast while recording/sending, so it never cancels or queues behind
+// an utterance. Cancellation and closing can still run during either task.
+async fn begin_task() -> Result<tokio::sync::RwLockReadGuard<'static, ()>, String> {
+  let saved = CARD_LAYOUT.lock().await;
+  if saved.is_some() || !is_live() { return Err("unavailable".into()); }
+  USER_TASKS.try_read().map_err(|_| "busy".into())
+}
 
 fn local_page(url: &Url, page: &str) -> bool {
   let local = matches!((url.scheme(), url.host_str(), url.port()),
@@ -69,6 +88,16 @@ struct CardSession {
   reset_at: Option<u64>,
   node: String,
   offline: bool,
+  #[serde(default, skip_serializing_if = "is_zero")]
+  unread: u32,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  unread_version: Option<String>,
+}
+
+fn is_zero(count: &u32) -> bool { *count == 0 }
+
+fn valid_unread_version(value: &str) -> bool {
+  value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn valid_avatar(value: &str) -> bool {
@@ -84,14 +113,17 @@ impl CardSnapshot {
   fn valid(&self) -> bool {
     matches!(self.language.as_str(), "zh-CN" | "en")
       && matches!(self.theme.as_str(), "light" | "dark")
-      && self.sessions.iter().all(|s| s.avatar.as_deref().is_none_or(valid_avatar))
+      && self.sessions.iter().all(|s| s.avatar.as_deref().is_none_or(valid_avatar)
+        && s.unread_version.as_deref().is_none_or(valid_unread_version))
   }
 }
 
 #[tauri::command]
-pub(crate) async fn show_muse_card(app: AppHandle, webview: Webview) -> Result<(), String> {
+pub(crate) async fn show_muse_card(
+  app: AppHandle, webview: Webview, from_widget: Option<bool>,
+) -> Result<(), String> {
   require(&webview, MANAGER)?;
-  show(&app).await
+  show_card(&app, from_widget.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -112,7 +144,7 @@ pub(crate) async fn publish_muse_card(
 
 // Only send an invalidation. Message text stays in the requested, verified session.
 pub(crate) fn history_changed(app: &AppHandle, uuid: Option<&str>) {
-  if LIVE.load(std::sync::atomic::Ordering::Relaxed) {
+  if is_live() {
     let _ = app.emit_to(CARD, "muse-card-history-changed", uuid);
   }
 }
@@ -123,6 +155,7 @@ pub(crate) async fn read_muse_card_history(
   uuid: String, latest_only: bool,
 ) -> Result<serde_json::Value, String> {
   require(&webview, CARD)?;
+  if CARD_LAYOUT.lock().await.is_some() { return Err("unavailable".into()); }
   mgr.muse_card_history(&app, &uuid, if latest_only { 1 } else { 30 }).await
 }
 
@@ -131,6 +164,7 @@ pub(crate) async fn prewarm_muse_card(
   app: AppHandle, webview: Webview, mgr: tauri::State<'_, Arc<SessionManager>>, uuid: String,
 ) -> Result<(), String> {
   require(&webview, CARD)?;
+  if CARD_LAYOUT.lock().await.is_some() { return Err("unavailable".into()); }
   mgr.prewarm_muse_card(&app, &uuid).await.map_err(|_| "unavailable".to_string())
 }
 
@@ -181,6 +215,7 @@ pub(crate) async fn dictate_muse_card(
   if ticket.len() != 32 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
     return Err("invalid".into());
   }
+  let _task = begin_task().await?;
   let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
   {
     let mut current = RECORDING.lock().map_err(|_| "failed")?;
@@ -225,6 +260,7 @@ pub(crate) async fn send_muse_card_reply(
   if !short_text(&text) || revision.is_empty() || revision.len() > 64 {
     return Err("invalid".into());
   }
+  let _task = begin_task().await?;
   match source.as_str() {
     "direct" => mgr.send_muse_card_direct(app, uuid, revision, text).await.map_err(|_| "stale".into()),
     "web" => mgr.send_muse_card_web(&app, &uuid, &revision, &text).await,
@@ -238,11 +274,23 @@ pub(crate) async fn muse_card_action(
   webview: Webview,
   action: String,
   uuid: Option<String>,
+  unread_version: Option<String>,
 ) -> Result<(), String> {
   require(&webview, CARD)?;
+  let mut saved = CARD_LAYOUT.lock().await;
   let window = app.get_webview_window(CARD).ok_or("桌面卡片已关闭")?;
   match action.as_str() {
     "ready" => app.emit_to(MANAGER, "muse-card-ready", ()),
+    "hide" => { cancel_recording(None); window.close() },
+    "drag" => window.start_dragging(),
+    "collapse" | "expand" => return set_collapsed(&window, &mut saved, action == "collapse", false).await,
+    _ if saved.is_some() => return Err("桌面卡片已收起".into()),
+    "viewed" => {
+      let id = uuid.filter(|id| crate::storage::normalize_uuid(id).as_ref() == Some(id))
+        .ok_or("无效的账号标识")?;
+      let version = unread_version.filter(|v| valid_unread_version(v)).ok_or("无效的未读版本")?;
+      app.emit_to(MANAGER, "muse-card-viewed", serde_json::json!({"uuid": id, "unreadVersion": version}))
+    }
     "open" => {
       crate::show_and_focus_main_window(&app);
       let Some(id) = uuid.filter(|id| !id.trim().is_empty()) else { return Ok(()) };
@@ -250,19 +298,112 @@ pub(crate) async fn muse_card_action(
     }
     "pin" => window.set_always_on_top(true),
     "unpin" => window.set_always_on_top(false),
-    "hide" => { cancel_recording(None); window.close() },
-    "drag" => window.start_dragging(),
     _ => return Err("未知的桌面卡片操作".into()),
   }.map_err(|_| "桌面卡片操作失败".into())
 }
 
+// Run the read/resize/restore sequence on one UI turn. Never wait on the
+// async layout mutex from a window event or from a main-thread callback.
+async fn on_card_thread<T: Send + 'static>(
+  window: &WebviewWindow,
+  operation: impl FnOnce(&WebviewWindow) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+  let card = window.clone();
+  let (tx, rx) = tokio::sync::oneshot::channel();
+  window.run_on_main_thread(move || {
+    if !tx.is_closed() { let _ = tx.send(operation(&card)); }
+  }).map_err(|_| "桌面卡片操作失败")?;
+  rx.await.map_err(|_| "桌面卡片已关闭")?
+}
+
+fn apply_layout(card: &WebviewWindow, layout: fold::Layout) -> tauri::Result<()> {
+  let (width, height) = layout.size;
+  let size = tauri::LogicalSize::new(width, height);
+  // Remove the old maximum before raising the minimum on expansion. Both
+  // constraints are in logical points so they follow per-monitor DPI changes.
+  if !layout.collapsed { card.set_max_size(None::<tauri::LogicalSize<f64>>)?; }
+  card.set_resizable(!layout.collapsed)?;
+  card.set_min_size(Some(if layout.collapsed { size } else {
+    tauri::LogicalSize::new(WIDTH.min(width), HEIGHT.min(height))
+  }))?;
+  if layout.collapsed { card.set_max_size(Some(size))?; }
+  card.set_size(size)?;
+  card.set_position(tauri::PhysicalPosition::new(layout.top_left.0, layout.top_left.1))?;
+  card.set_always_on_top(layout.pinned)
+}
+
+async fn set_collapsed(
+  window: &WebviewWindow, saved: &mut Option<fold::Layout>, collapsed: bool, notify: bool,
+) -> Result<(), String> {
+  if saved.is_some() == collapsed { return Ok(()); }
+  let _idle = USER_TASKS.try_write().map_err(|_| "busy")?;
+  let previous = *saved;
+  *saved = on_card_thread(window, move |card| {
+    const ERROR: &str = "桌面卡片尺寸调整失败";
+    let scale = card.scale_factor().map_err(|_| ERROR)?;
+    if !scale.is_finite() || scale <= 0. { return Err(ERROR.into()); }
+    let size = card.inner_size().map_err(|_| ERROR)?;
+    let position = card.outer_position().map_err(|_| ERROR)?;
+    let current = fold::Layout {
+      size: (size.width as f64 / scale, size.height as f64 / scale),
+      top_left: (position.x, position.y),
+      pinned: card.is_always_on_top().map_err(|_| ERROR)?,
+      collapsed: previous.is_some(),
+    };
+    let monitor = match card.current_monitor().map_err(|_| ERROR)? {
+      Some(monitor) => monitor,
+      None => card.primary_monitor().map_err(|_| ERROR)?.ok_or(ERROR)?,
+    };
+    let work = monitor.work_area();
+    let screen = fold::Screen {
+      origin: (work.position.x, work.position.y),
+      size: (work.size.width, work.size.height),
+      scale: monitor.scale_factor(),
+    };
+    fold::change(previous, current, screen, |layout| {
+      apply_layout(card, layout).map_err(|_| ERROR)?;
+      if notify && !layout.collapsed {
+        card.emit_to(CARD, "muse-card-expand", ()).map_err(|_| ERROR)?;
+      }
+      Ok(())
+    })
+  }).await?;
+  Ok(())
+}
+
+async fn present(window: &WebviewWindow, from_widget: bool, reused: bool) -> Result<(), String> {
+  #[cfg(target_os = "macos")]
+  if from_widget {
+    return on_card_thread(window, |card| {
+      let handle = card.ns_window().map_err(|_| "桌面卡片显示失败")?;
+      // SAFETY: Tauri owns the live window throughout this UI-thread callback.
+      let native = unsafe { &*handle.cast::<objc2_app_kit::NSWindow>() };
+      native.orderFrontRegardless();
+      Ok(())
+    }).await;
+  }
+  #[cfg(windows)]
+  let _ = from_widget;
+  window.show().map_err(|_| "桌面卡片显示失败")?;
+  if reused { window.set_focus().map_err(|_| "桌面卡片显示失败")?; }
+  Ok(())
+}
+
 pub(crate) async fn show(app: &AppHandle) -> Result<(), String> {
+  show_card(app, false).await
+}
+
+async fn show_card(app: &AppHandle, from_widget: bool) -> Result<(), String> {
   // Both the tray and the manager can request a window at the same time.
-  let _opening = OPENING.lock().await;
+  let mut saved = CARD_LAYOUT.lock().await;
   if let Some(window) = app.get_webview_window(CARD) {
-    window.show().and_then(|_| window.set_focus()).map_err(|_| "桌面卡片显示失败")?;
+    // A widget's targeted snapshot expands the UI in the same render as
+    // selecting the requested chat. A bare expand could first expose the old one.
+    set_collapsed(&window, &mut saved, false, !from_widget).await?;
+    present(&window, from_widget, true).await?;
     return app.emit_to(MANAGER, "muse-card-ready", ()).map_err(|_| "桌面卡片刷新失败".into());
   }
+  *saved = None;
   let builder = tauri::WebviewWindowBuilder::new(app, CARD, tauri::WebviewUrl::App("muse-card.html".into()))
     .title("Muse · AgentMe")
     .inner_size(WIDTH, HEIGHT)
@@ -282,6 +423,7 @@ pub(crate) async fn show(app: &AppHandle) -> Result<(), String> {
   #[cfg(target_os = "macos")]
   let builder = {
     use tauri::window::{Effect, EffectState, EffectsBuilder};
+    let builder = if from_widget { builder.focused(false) } else { builder };
     // Attach one native surface behind the card at creation. Tauri falls back
     // to NSVisualEffectView on systems without NSGlassEffectView (macOS < 26).
     // Keep the WKWebView in its original host throughout focus and resize.
@@ -311,7 +453,11 @@ pub(crate) async fn show(app: &AppHandle) -> Result<(), String> {
       let _ = handle.emit_to(MANAGER, "muse-card-closed", ());
     }
   });
-  window.show().map_err(|_| "桌面卡片显示失败".into())
+  if let Err(error) = present(&window, from_widget, false).await {
+    let _ = window.destroy();
+    return Err(error);
+  }
+  Ok(())
 }
 
 // Clip the shared host, including WebKit's edge pixels. Otherwise AppKit
@@ -442,6 +588,29 @@ mod tests {
     let valid = |state: &Value| serde_json::from_value::<CardSnapshot>(state.clone())
       .is_ok_and(|snapshot| snapshot.valid());
     assert!(valid(&state));
+    let project = |state: &Value| serde_json::to_value(
+      serde_json::from_value::<CardSnapshot>(state.clone()).unwrap()
+    ).unwrap()["sessions"][0].clone();
+    assert!(project(&state).get("unread").is_none());
+    state["sessions"][0]["unread"] = json!(0);
+    assert!(project(&state).get("unread").is_none());
+    state["sessions"][0]["unread"] = json!(17);
+    assert_eq!(project(&state)["unread"], 17);
+    assert!(project(&state).get("unreadVersion").is_none());
+    let version = "ad13".repeat(8);
+    state["sessions"][0]["unreadVersion"] = json!(version);
+    assert!(valid(&state));
+    assert_eq!(project(&state)["unreadVersion"], version);
+    for invalid in [json!(""), json!("g".repeat(32)), json!("a".repeat(33))] {
+      state["sessions"][0]["unreadVersion"] = invalid;
+      assert!(!valid(&state));
+    }
+    state["sessions"][0].as_object_mut().unwrap().remove("unreadVersion");
+    for invalid in [json!(-1), json!(1.2), json!(u64::MAX), json!("3")] {
+      state["sessions"][0]["unread"] = invalid;
+      assert!(!valid(&state));
+    }
+    state["sessions"][0].as_object_mut().unwrap().remove("unread");
     state["sessions"][0]["avatar"] = json!("data:image/png;base64,iVBORw0KGgo=");
     assert!(valid(&state));
     state["sessions"][0]["proxy"] = json!({});

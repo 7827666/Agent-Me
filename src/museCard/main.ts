@@ -5,7 +5,8 @@ import type { History } from "./conversation";
 import type { CardSnapshot } from "./model";
 import "./style.css";
 
-const send = (action: string, uuid?: string) => invoke<void>("muse_card_action", { action, uuid });
+const send = (action: string, uuid?: string, unreadVersion?: string) =>
+  invoke<void>("muse_card_action", { action, uuid, unreadVersion });
 const root = document.querySelector<HTMLElement>("#muse-card")!;
 if ("__MUSE_CARD_APPKIT__" in window) root.dataset.material = "appkit";
 const card = mountCard(root, send, {
@@ -20,6 +21,7 @@ document.title = "Muse · AgentMe";
 // Subscribe before announcing readiness. A tray click may precede manager startup.
 let received = false;
 async function connect() {
+  await listen("muse-card-expand", () => card.expand());
   await listen<string>("muse-card-listening", ({payload}) => card.listening(payload));
   await listen<string | null>("muse-card-history-changed", ({payload}) => card.invalidate(payload));
   await listen<CardSnapshot>("muse-card-state", ({ payload }) => {

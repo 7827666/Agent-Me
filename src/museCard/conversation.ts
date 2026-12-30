@@ -119,6 +119,7 @@ export function conversation(
   let selected: CardSession | undefined;
   let state: History | undefined;
   let english = false, latest = 0, loading = false, again = false, failed = false;
+  let requestedAgain = false;
   let recorder: string | null = null;
   let listening = false;
   // Only the preference is persistent. Never store a transcript or transfer
@@ -359,9 +360,12 @@ export function conversation(
     const delay = wakeUntil > 0 ? 1100 : state?.source === "direct" ? 30000 : state?.source === "web" ? 5000 : 9000;
     poll = window.setTimeout(() => void reload(), delay);
   }
-  async function reload() {
-    if (!selected || document.hidden) return;
-    if (loading) { again = true; return; }
+  async function reload(onViewed?: () => void, requested = false) {
+    // When AppKit orders the card forward without activating the manager,
+    // WebKit can still report the page as hidden. Fulfil the one-shot read.
+    // Keep automatic polling, prewarming and read receipts visibility-gated.
+    if (!selected || (!requested && document.hidden)) return;
+    if (loading) { again = true; requestedAgain ||= requested; return; }
     const uuid = selected.uuid;
     const seq = ++latest;
     loading = true;
@@ -383,6 +387,13 @@ export function conversation(
       state = next;
       failed = false;
       if (changed) draw(newMessage);
+      // Only an explicit portrait click can acknowledge a reply. Polling,
+      // switching accounts and empty/unloaded results never consume unread.
+      const last = next.messages.at(-1);
+      const complete = next.source === "direct" ? last?.status === "done"
+        : next.source === "web" && next.allowChoices === true && (!last?.status || last.status === "done");
+      if (onViewed && !document.hidden && feed.clientHeight && !again &&
+        complete && last?.role === "assistant" && textFor(last, say)) onViewed();
     } catch {
       if (seq !== latest) return;
       cancelInput();
@@ -395,7 +406,11 @@ export function conversation(
       if (seq === latest) {
         loading = false;
         controls();
-        if (again) { again = false; void reload(); } else schedule();
+        if (again) {
+          const explicit = requestedAgain;
+          again = requestedAgain = false;
+          void reload(undefined, explicit);
+        } else schedule();
       }
     }
   }
@@ -466,7 +481,7 @@ export function conversation(
   };
   refresh.onclick = () => {
     if (wakeUntil < 0 && (failed || state?.source === "unloaded")) wakeUntil = 0;
-    void reload();
+    void reload(undefined, true);
   };
   feed.onscroll = () => {
     const choice = feed.querySelector(".choice:focus");
@@ -484,7 +499,7 @@ export function conversation(
   });
   window.addEventListener("focus", () => { if (!recorder) void reload(); });
   return {
-    select(item: CardSession | undefined, en: boolean) {
+    select(item: CardSession | undefined, en: boolean, onViewed?: () => void) {
       const changed = selected?.uuid !== item?.uuid || selected?.offline !== item?.offline;
       const repaint = selected?.avatar !== item?.avatar || selected?.name !== item?.name || english !== en;
       selected = item;
@@ -499,12 +514,13 @@ export function conversation(
         debounce = undefined;
         cancelInput();
         state = undefined;
-        failed = loading = again = false;
+        failed = loading = again = requestedAgain = false;
         draw(true);
-        if (item) void reload();
+        if (item) void reload(onViewed, true);
       } else if (repaint) draw();
       else controls();
     },
+    refresh() { void reload(undefined, true); },
     resize() { draw(true); if (selected) void reload(); },
     keepReadingPosition() {
       reader.layout(false);
@@ -524,6 +540,13 @@ export function conversation(
       if (recorder !== ticket) return;
       listening = true;
       controls();
+    },
+    canCollapse() {
+      if (pending) feedback(say("请先发送或取消这段语音", "Send or cancel the transcript first"));
+      else if (cancelRecording()) feedback(say("已取消录音，未发送。再次点击可收起", "Recording cancelled. Click again to collapse"));
+      else if (sending.size) feedback(say("正在发送，请稍候", "Sending… Please wait"));
+      else return true;
+      return false;
     },
     cancelInput,
   };

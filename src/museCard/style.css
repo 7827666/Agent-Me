@@ -719,7 +719,7 @@ body {
 .muse-card[data-theme="dark"] .face { --face-bg: #ffffff14; }
 .compact .choice:focus-visible { outline-offset: -1px; }
 /* Match the smaller, medium-size macOS widgets when resized down. */
-.muse-card.compact.short { grid-template-rows: 28px minmax(0,1fr); }
+.muse-card.compact.short:not(.collapsed) { grid-template-rows: 28px minmax(0,1fr); }
 .compact.short .content { grid-template-rows: 54px minmax(0,1fr); }
 .compact.short .hero .face { width: 39px; height: 39px; }
 .compact.short nav button { min-height: 48px; flex-basis: 50%; gap: 3px; }
@@ -836,4 +836,108 @@ body {
 @media (forced-colors: active) {
   .compact .feed:is(.above,.below) { -webkit-mask-image: none; mask-image: none; }
   .compact .read-nav button { border: 1px solid ButtonText; }
+}
+
+/* Folded window, 60 × 184 logical pixels. Reuse the selected portrait and
+   its scrollable peers. Leave room above each face for the unread count. */
+.muse-card:not(.collapsed) .unread,
+.muse-card.collapsed :is(.drag > *, header button, .details, .mini, .caption, .sky),
+.muse-card.collapsed .content::after { display: none; }
+.muse-card.collapsed {
+  --badge: #d83146;
+  grid-template: 15px minmax(0, 1fr) / minmax(0, 1fr);
+}
+.muse-card.collapsed header {
+  grid-column: 1;
+  padding: 0;
+  border: 0;
+}
+.muse-card.collapsed .drag {
+  padding: 0;
+  justify-content: center;
+}
+.muse-card.collapsed .drag::before {
+  content: "";
+  width: 19px;
+  height: 3px;
+  border-radius: 3px;
+  background: var(--label);
+  opacity: .33;
+}
+.muse-card.collapsed .drag:hover::before { opacity: .7; }
+.muse-card.collapsed .content {
+  grid-area: 2 / 1;
+  grid-template-rows: 46px auto 18px;
+  align-content: center;
+  cursor: pointer;
+}
+.muse-card.collapsed .hero {
+  padding: 0;
+  border: 0;
+  border-radius: 16px;
+}
+.muse-card.collapsed .hero .face { width: 40px; height: 40px; font-size: 20px; }
+.muse-card.collapsed .hero:hover .face { transform: scale(1.04); }
+.muse-card.collapsed .body { display: block; }
+.muse-card.collapsed nav {
+  height: calc(min(3, var(--peers)) * 35px);
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  border-radius: 0;
+  box-shadow: none;
+  overflow-x: hidden;
+  scroll-snap-type: y mandatory;
+  scroll-padding: 0;
+  scrollbar-width: none;
+}
+.muse-card.collapsed nav::-webkit-scrollbar { display: none; }
+.muse-card.collapsed nav button {
+  position: relative;
+  min-height: 0;
+  flex: 0 0 35px;
+  scroll-snap-align: start;
+  border-radius: 12px;
+}
+.muse-card.collapsed nav button .face { width: 28px; height: 28px; font-size: 14px; }
+.muse-card.collapsed .unread {
+  position: absolute;
+  right: 3px;
+  top: 1px;
+  min-width: 13px;
+  padding: 0 2px;
+  border-radius: 9px;
+  background: var(--badge);
+  box-shadow: 0 0 0 1px var(--paper);
+  color: white;
+  text-align: center;
+  font-size: 9px;
+  line-height: 13px;
+  font-weight: 680;
+  pointer-events: none;
+}
+.muse-card.collapsed .hero .unread { font-size: 10px; min-width: 16px; line-height: 16px; }
+.muse-card.collapsed .more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  color: var(--label);
+  border-radius: 9px;
+}
+.muse-card.collapsed .more:hover { background: var(--hover); }
+.muse-card.collapsed .more.above svg { transform: rotate(180deg); }
+.muse-card.collapsed .more.has-unread::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  background: var(--badge);
+  border-radius: 50%;
+}
+.muse-card.collapsed .feedback {
+  left: 50%;
+  bottom: 10px;
+  max-width: calc(100% - 6px);
+  padding: 5px;
+  text-align: center;
 }

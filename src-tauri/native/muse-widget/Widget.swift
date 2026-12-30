@@ -7,9 +7,9 @@ import WidgetKit
 struct MuseProvider: TimelineProvider {
     private func current(at date: Date) -> MuseEntry {
         let missing = MuseEntry(date: date, summary: nil, updated: nil)
-        guard let id = Bundle.main.bundleIdentifier, id.hasSuffix(".MuseWidget"),
+        guard let id = Bundle.main.bundleIdentifier, id.hasSuffix(".MuseWidgetHost.MuseWidget"),
               let home = getpwuid(getuid())?.pointee.pw_dir else { return missing }
-        let host = id.dropLast(".MuseWidget".count)
+        let host = id.dropLast(".MuseWidgetHost.MuseWidget".count)
         let url = URL(fileURLWithPath: String(cString: home), isDirectory: true)
             .appendingPathComponent("Library/Caches/\(host).muse-widget/snapshot.json")
         guard let attributes = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey]),
@@ -44,10 +44,10 @@ struct MuseWidget: Widget {
             MuseBody(entry: entry)
                 .containerBackground(.background, for: .widget)
         }
-        .configurationDisplayName("Muse · AgentMe")
+        .configurationDisplayName(MuseSummary.prefersEnglish ? "Muse Messages · AgentMe" : "Muse 消息 · AgentMe")
         .description(MuseSummary.prefersEnglish
-            ? "Read the latest Muse reply, check quota and open quick replies."
-            : "查看 Muse 的最新回复、剩余额度和重置时间，点按打开快捷回复。")
+            ? "Switch portraits, browse sessions and open the conversation in a floating card."
+            : "点小头像切换会话，点页码翻页。点消息展开浮窗，点大头像进入 AgentMe。")
         .supportedFamilies([.systemMedium])
         .contentMarginsDisabled()
     }

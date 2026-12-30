@@ -1,7 +1,7 @@
 // Read only the mounted chat transcript. A background WebView may be hidden
 // at the window level while its conversation is still laid out normally.
-(() => {
-  const empty = '{"messages":[],"truncated":false,"canSend":false,"allowChoices":false,"revision":""}';
+((widget) => {
+  const empty = widget ? "null" : '{"messages":[],"truncated":false,"canSend":false,"allowChoices":false,"revision":""}';
   try {
     if (window !== window.top || location.protocol !== "https:" || location.port ||
         !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*muse\.ai$/i.test(location.hostname) ||
@@ -12,9 +12,9 @@
 
     const excluded = [
       "nav", "aside", "header", "footer", "dialog", "form", "button", "input", "textarea", "select",
-      "a", "script", "style", "noscript", "template", "svg", "iframe", "time", "audio", "video",
+      ...(widget ? [] : ["a"]), "script", "style", "noscript", "template", "svg", "iframe", "time", "audio", "video",
       "[hidden]", "[inert]", "[aria-hidden=true]", "[aria-modal=true]", "[contenteditable]:not([contenteditable=false])",
-      '[role="button"]', '[role="link"]', '[role="textbox"]', '[role="search"]', '[role="navigation"]',
+      '[role="button"]', widget ? '[role="link"]:not(a)' : '[role="link"]', '[role="textbox"]', '[role="search"]', '[role="navigation"]',
       '[role="complementary"]', '[role="dialog"]', '[role="menu"]', '[role="toolbar"]',
       '[data-hatch-avatar-host]', '[data-hatch-media-owner]', '[data-sensitive]', '[data-private]',
       '[role="status"]', '[role="alert"]', '.sr-only', '.visually-hidden', 'details:not([open])',
@@ -57,6 +57,11 @@
       "[data-message-id]", "[data-message-author-role]", "[data-hatch-message-id]", "[data-hatch-message]",
       '[data-role="assistant"]', '[data-role="user"]', '[data-testid="message-bubble"]',
       '[data-testid="assistant-message" i]', '[data-testid="user-message" i]', '[data-testid="assistant-response" i]',
+      // A sender can be the only marker on a turn, or on a child of its ID.
+      // Keep unknown senders as boundaries so the previous reply stays hidden.
+      ...(widget ? ['[data-testid="assistant" i]', '[data-testid="user" i]', '[data-sender]',
+        ...["assistant", "model", "bot", "ai", "muse", "user", "human", "self", "me"]
+          .map(role => '[data-role="' + role + '" i]')] : []),
       '[class~="message-bubble" i]', '[class*="message-bubble-" i]',
     ].join(",");
     const turn = '[data-testid*="conversation-turn" i],[data-testid="message-text"],[class*="message-content" i],[class~="chat-message" i],[class*="chat-message-" i]';
@@ -74,7 +79,12 @@
       const inList = el.closest(list);
       const explicit = el.matches(message);
       if (!inList && (!el.closest('main,[role="main"]') || (!explicit && !el.matches(turn)))) continue;
-      if (inList === el || !allowed(el)) continue;
+      if (widget && explicit && el.closest("[data-sensitive],[data-private]")) {
+        // A private final turn must not expose the preceding reply in its place.
+        rows.clear();
+        continue;
+      }
+      if (inList === el || !allowed(el) || (widget && el.closest("a"))) continue;
       const parent = el.parentElement;
       if (!explicit && parent?.closest(message)) continue;
       if (!explicit && !el.matches(turn) && parent?.closest(turn + "," + fallback)) continue;
@@ -97,11 +107,17 @@
       return inferred;
     }
 
+    const addresses = /(?:(?:https?|ftp|file|blob|data|mailto|javascript):|www\.)\S+/gi;
+
     function readText(row) {
-      // Read text nodes only after pruning controls, links and hidden branches.
+      // Read text nodes only after pruning controls and hidden branches.
       let text = "";
       let complete = true;
       function walk(el) {
+        if (widget && el.matches("pre,code,kbd,samp")) {
+          text += "[代码]";
+          return;
+        }
         if (el.matches('pre,code,kbd,samp,img,picture,canvas,object,embed,figure,table,[data-attachment-id],[data-upload-id]')) {
           complete = false;
         }
@@ -113,19 +129,38 @@
             if (!allowed(child)) { complete = false; continue; }
             const block = /^(BR|P|DIV|PRE|BLOCKQUOTE|LI|TR|H[1-6])$/.test(child.tagName);
             if (block && text && !text.endsWith("\n")) text += "\n";
+            const start = text.length;
             walk(child);
+            if (widget && child.tagName === "A") {
+              // A displayed address can span several styled nodes. Process
+              // the full visible label without ever reading the destination.
+              const label = text.slice(start).replace(addresses, "");
+              const domain = /^(?:\/\/|(?:[\w-]+\.)+[a-z]{2,}(?:[/:?#]|$))/i;
+              text = text.slice(0, start) + (domain.test(label.trim()) ? "" : label);
+            }
             if (block && text && !text.endsWith("\n")) text += "\n";
           }
         }
       }
       walk(row);
       if (/-----BEGIN [A-Z ]*PRIVATE KEY/i.test(text)) return { content: "", complete: false };
-      const safe = text.split(/\r?\n/).filter(line =>
-        !/(?:\b(?:bearer|authorization|password|cookie|api[_ -]?key|(?:access[_ -]?|refresh[_ -]?)?token|secret)\b|\bsk-[\w-]{12,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+|密码|验证码|密钥)/i.test(line)
-      ).join("\n").replace(/(?:(?:https?|ftp|file|blob|data|mailto|javascript):|www\.)\S+/gi, "");
+      if (widget) {
+        text = text.replace(/(?:\x60{3}|~~~)[\s\S]*?(?:\x60{3}|~~~|$)|\x60[^\x60\n]*(?:\x60|$)/g, "[代码]")
+          .replace(/!?\[([^\]\n]*)\]\([^)\n]*\)/g, "$1");
+      }
+      const sensitive = /(?:\b(?:bearer|authorization|password|cookie|api[_ -]?key|(?:access[_ -]?|refresh[_ -]?)?token|secret)\b|\bsk-[\w-]{12,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+|密码|验证码|密钥)/i;
+      // A credential can follow its label on the next line. Never archive a partial reply.
+      if (widget && sensitive.test(text)) return { content: "", complete: false };
+      const safe = text.split(/\r?\n/).filter(line => !sensitive.test(line)).join("\n").replace(addresses, "");
       const content = (safe.includes("@") ? safe.replace(/[^\s@]{1,80}@[^\s@.]+\.[^\s@]+/g, "") : safe).trim();
       complete = complete && text.length <= 16000 && content === text.trim() && !/[\x60]|\]\s*\(|~~~/u.test(content);
       return { content, complete };
+    }
+
+    function conflictingSpeaker(el) {
+      return el.matches('[data-testid="user" i],[data-testid="user-message" i]') ||
+        ["data-message-author-role", "data-role", "data-sender", "data-hatch-message"].some(attr =>
+          /^(user|human|self|me|tool|system)$/i.test(el.getAttribute(attr)));
     }
 
     function explicitAssistant(row, content) {
@@ -134,17 +169,76 @@
       let confirmed = false;
       for (let p = row; p && !p.matches(list + ',main,[role="main"]'); p = p.parentElement) {
         if (p.matches("code,pre")) return false;
-        if (!p.matches(message + "," + turn)) continue;
-        if (p !== row) {
+        if (!widget && !p.matches(message + "," + turn)) continue;
+        if (!widget && p !== row) {
           const outer = readText(p);
           if (!outer.complete || outer.content !== content) return false;
         }
         const role = p.getAttribute("data-message-author-role") || p.getAttribute("data-role") ||
           p.getAttribute("data-sender") || p.getAttribute("data-hatch-message");
         if (role && !/^(assistant|model|bot|ai|muse)$/i.test(role)) return false;
-        if (role || p.matches('[data-testid="assistant-message" i],[data-testid="assistant-response" i]')) confirmed = true;
+        if (widget && conflictingSpeaker(p)) return false;
+        if (role || p.matches('[data-testid="assistant-message" i],[data-testid="assistant-response" i]') ||
+            (widget && p.matches('[data-testid="assistant" i]'))) confirmed = true;
       }
       return confirmed;
+    }
+
+    const shown = el => {
+      const rect = el.getBoundingClientRect();
+      if (!rect.width || !rect.height || el.closest('[hidden],[inert],[aria-hidden="true"]')) return false;
+      for (let p = el; p; p = p.parentElement) {
+        const s = getComputedStyle(p);
+        if (s.visibility !== "visible" || Number(s.opacity) === 0 || s.contentVisibility === "hidden") return false;
+      }
+      return true;
+    };
+    const blocked = [
+      'dialog[open]', '[role="dialog"]', '[role="alertdialog"]', '[aria-modal="true"]',
+      '[aria-busy="true"]', '[data-streaming="true"]', '[data-testid*="approv" i]',
+      '[class*="approval" i]', '[data-testid*="confirm" i]', '[data-testid*="stop" i]',
+      '[class*="permission" i]', '[class*="authorize" i]', '[class*="consent" i]', '[data-testid*="permiss" i]',
+      '[data-testid*="streaming" i]', 'input[type="password"]', 'input[type="email"]', 'input[autocomplete="one-time-code"]',
+    ].join(",");
+    const blockingAction = /stop|cancel generation|approv|confirm|allow|reject|permission|decline|authorize|deny|停止|批准|审批|确认|同意|拒绝|允许|授权|中止/i;
+    const unfinished = ["streaming", "generating", "sending", "queued", "waiting_approval", "waiting-approval"]
+      .flatMap(s => ['[data-state="' + s + '" i]', '[data-status="' + s + '" i]']).join(",");
+    const latestRow = Array.from(rows).at(-1);
+    const inProgress = latestRow?.closest(unfinished) || Array.from(root.querySelectorAll(unfinished)).some(mounted);
+
+    // Only the last mounted turn may be published. Never fall through to an
+    // older message, inspect a draft, or include the rest of the transcript.
+    if (widget) {
+      const row = latestRow;
+      if (!row || !mounted(row) || lists.length > 1 || (main && lists.length !== localLists.length) ||
+          speaker(row) !== "assistant" || !explicitAssistant(row) ||
+          Array.from(row.querySelectorAll(message)).some(el => allowed(el) && conflictingSpeaker(el)) ||
+          inProgress ||
+          window.__maamWebReplyTracker?.pending || Object.keys(window.__maamGroupJobs || {}).length ||
+          Array.from(document.querySelectorAll(blocked)).some(shown)) return empty;
+      const { content } = readText(row);
+      if (!content) return empty;
+      const editable = 'input,textarea,[contenteditable],[role="textbox"],[class*="draft" i],[data-testid*="draft" i]';
+      // A literal “确认” in a reply's own answer choices is not by itself
+      // an approval. Ambiguous controls, dialogs and permissions still block.
+      function inlineChoice(btn, labels) {
+        if (!labels.every(s => /^(确认|confirm)$/i.test(s.trim())) ||
+            !btn.matches('button[type="button"]') || btn.closest("form,dialog") ||
+            btn.matches("[form],[formaction],[formtarget],[popovertarget],[commandfor]")) return false;
+        const group = btn.closest('.choices,[role="group"][aria-label="选项"],[role="group"][aria-label="choices" i]');
+        if (!group || !row.contains(group) || group.querySelector(editable) ||
+            /授权|审批|批准|权限|允许|请求|执行|访问|删除|支付|购买|转账|重置|approve|permission|authorize|allow|delete|purchase|payment|reset/i.test(content)) return false;
+        const buttons = Array.from(group.querySelectorAll('button,[role="button"]')).filter(shown);
+        return buttons.length > 1 && buttons.every(other => other.matches('button[type="button"]') &&
+          !/取消|暂不|拒绝|cancel|deny|reject|decline/i.test([other.innerText, other.getAttribute("aria-label")].join(" ")));
+      }
+      for (const btn of document.querySelectorAll('button,[role="button"]')) {
+        if (!shown(btn) || btn.closest(editable) || btn.querySelector(editable)) continue;
+        const labels = [btn.getAttribute("aria-label"), btn.getAttribute("title"), btn.innerText].filter(Boolean);
+        if (blockingAction.test(btn.getAttribute("data-testid")) ||
+            (labels.some(s => blockingAction.test(s)) && !inlineChoice(btn, labels))) return empty;
+      }
+      return JSON.stringify({ role: "assistant", content: Array.from(content).slice(0, 512).join("") });
     }
 
     const messages = [];
@@ -186,26 +280,10 @@
 
     // Keep ordinary messages visible even while another action blocks replies.
     // Inspect control state only. Never include a draft, attachment or URL in IPC.
-    const shown = el => {
-      const rect = el.getBoundingClientRect();
-      if (!rect.width || !rect.height || el.closest('[hidden],[inert],[aria-hidden="true"]')) return false;
-      for (let p = el; p; p = p.parentElement) {
-        const s = getComputedStyle(p);
-        if (s.visibility !== "visible" || Number(s.opacity) === 0 || s.contentVisibility === "hidden") return false;
-      }
-      return true;
-    };
     const editors = Array.from(document.querySelectorAll('textarea,[contenteditable="true"],[role="textbox"]'));
     const buttons = Array.from(document.querySelectorAll("button"));
     const visibleEditors = editors.filter(shown);
     const editor = visibleEditors.length === 1 ? visibleEditors[0] : null;
-    const blocked = [
-      'dialog[open]', '[role="dialog"]', '[role="alertdialog"]', '[aria-modal="true"]',
-      '[aria-busy="true"]', '[data-streaming="true"]', '[data-testid*="approv" i]',
-      '[class*="approval" i]', '[data-testid*="confirm" i]', '[data-testid*="stop" i]',
-      '[class*="permission" i]', '[class*="authorize" i]', '[class*="consent" i]', '[data-testid*="permiss" i]',
-      '[data-testid*="streaming" i]', 'input[type="password"]', 'input[type="email"]', 'input[autocomplete="one-time-code"]',
-    ].join(",");
     const attachments = [
       '[data-attachment-id]', '[data-upload-id]', '[data-testid*="attachment-preview" i]',
       '[data-testid*="file-chip" i]', '[class*="attachment-preview" i]', '[class*="file-chip" i]',
@@ -214,7 +292,7 @@
     ].join(",");
     function composer() {
       if (!editor || !main || !main.contains(editor) || lists.length !== 1 || localLists.length !== 1 ||
-          root.contains(editor) || latestOmitted || messages.at(-1).role === "user" ||
+          root.contains(editor) || latestOmitted || inProgress || messages.at(-1).role === "user" ||
           window.__maamWebReplyTracker?.pending || Object.keys(window.__maamGroupJobs || {}).length ||
           editor.readOnly || editor.matches(':disabled,[aria-disabled=true],[aria-readonly=true]') ||
           editor.closest('nav,aside,header,[role="search"],[role="navigation"],[role="complementary"],' +
@@ -244,7 +322,7 @@
         const labels = [btn.getAttribute("aria-label"), btn.getAttribute("title"), btn.innerText]
           .map(s => (s || "").trim()).filter(Boolean);
         const testId = btn.getAttribute("data-testid") || "";
-        if ([...labels, testId].some(s => /stop|cancel generation|approv|confirm|allow|reject|permission|decline|authorize|deny|停止|批准|审批|确认|同意|拒绝|允许|授权|中止/i.test(s))) return null;
+        if ([...labels, testId].some(s => blockingAction.test(s))) return null;
         if (!labels.some(s => sendName.test(s)) && !sendName.test(testId)) continue;
         if (send || !scope.contains(btn) || !btn.matches("button") || labels.some(s => !sendName.test(s)) ||
             btn.matches('[formaction],[form],[formtarget],[popovertarget],[commandfor]') ||
@@ -269,4 +347,4 @@
   } catch {
     return empty;
   }
-})()
+})

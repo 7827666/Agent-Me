@@ -15,12 +15,13 @@
 ## 核心特性
 
 ### 1. 现代桌面工作台与左侧平台收纳
-- **Muse 原生小组件（macOS 14 及以上）** 首次启动包含扩展的 AgentMe 后，右击桌面空白处，选择「编辑小组件」，搜索 `AgentMe`，添加中号的「Muse · AgentMe」。使用旧版时请先从菜单栏退出。
-  - 左侧最多显示一个主会话和三个副头像。小头像可切换组件显示的会话，大头像和正文进入主客户端。「快捷回复」唤起下方的浮窗，在那里选择选项或用语音派任务。点组件本身不会发送消息或开始录音。
-  - 添加后，AgentMe 才会在本机专用缓存中保存头像、名称、额度、重置时间、地区和主会话最近一条已完成回复的摘要。摘要最多 120 字，部分内容会隐藏。组件不会为了取消息而唤醒休眠的网页。
+- **Muse 原生小组件（macOS 14 及以上）** 退出旧版并启动新版 AgentMe。在桌面空白处右击，选择「编辑小组件」，搜索 `AgentMe`，添加中号的「Muse 消息 · AgentMe」。如果曾添加「Muse · AgentMe」，请先移除旧组件。
+  - 左侧显示主头像和最多三个副头像，点副头像切换摘要，点下方页码循环翻页。点消息或「快捷回复」展开所选会话的浮窗，点大头像进入主客户端。点组件不会发送消息或录音。
+  - 添加后，AgentMe 在本机专用缓存中保存当前页的头像、名称、额度、重置时间、地区和主会话最近一条已完成回复的摘要（最多 120 字）。部分内容会隐藏。只有主动选中已回收的网页会话时，才会尝试在后台加载该会话。
   - 刷新时机由 macOS 安排，退出客户端后仍可能看到上次的内容。分享屏幕时请注意保护隐私。移除最后一个组件后，AgentMe 下次检测到时会清除专用缓存。
 - **Muse 桌面卡片（macOS、Windows）** 打开「消息」，点击搜索框下方的「桌面卡片」。侧栏收起时，按 `⌘K` 或 `Ctrl+K` 搜索「卡片」，也可以右击菜单栏或托盘图标选择「Muse 桌面卡片」。
   - 点击小头像只切换卡片里的会话，点击大头像进入主窗口。悬停查看剩余额度、重置时间和节点。卡片默认不置顶，可点图钉置顶。
+  - 点图钉旁的收起按钮，卡片变成置顶头像栏，显示主头像、最多三个副头像和未读角标。拖动顶部短横条移动，滚动或点底部箭头找其他会话，点任意头像展开该会话，并恢复原来的大小和置顶状态。
   - 长消息可滚动阅读。点「3 个选项」只跳转，点具体选项直接回复。语音默认「立即发」，可切到「先确认」核对收件人和文字。需要系统语音识别支持和麦克风权限。
   - 卡片会在桌面显示会话内容。共享屏幕前可以点 × 关闭，重新点击入口即可打开。退出 AgentMe 时卡片一起关闭。
 - **轻量简洁双主题 UI** 支持亮色和暗色主题。可在顶部独立折叠 **「导航」** 和 **「列表」** 边栏，也可拖拽调整宽度。
@@ -112,10 +113,11 @@ npm run tauri -- build --config src-tauri/tauri.desktop.conf.json
 
 ### 验证 macOS 小组件
 
-macOS 构建需要 `xcrun`、Swift 编译器和 macOS 14 或更新的 SDK。打包会自动构建并嵌入 `Contents/PlugIns/MuseWidget.appex`。开发服务器不会向系统注册扩展。运行以下命令检查数据投影、时间线以及实际安装包。
+macOS 构建需要 `xcrun`、Swift 编译器和 macOS 14 或更新的 SDK。打包会把扩展放在 `Contents/Helpers/AgentMe Muse.app/Contents/PlugIns/MuseWidget.appex` 下。无窗口的辅助程序负责转发点击和请求系统刷新。开发服务器不会向系统注册扩展。可用以下命令检查数据投影、时间线和安装包。
 
 ```bash
 node scripts/test-muse-widget.mjs
+node scripts/test-muse-card-collapse.mjs
 xcrun swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" src-tauri/native/muse-widget/Presentation.swift scripts/test-muse-widget.swift -o /tmp/agentme-widget-test
 /tmp/agentme-widget-test
 node scripts/check-muse-widget.mjs "src-tauri/target/release/bundle/macos/AgentMe.app"

@@ -6,7 +6,7 @@
     "macOS": {
       "signingIdentity": "-",
       "files": {
-        "PlugIns/MuseWidget.appex": "target/widget/MuseWidget.appex"
+        "Helpers/AgentMe Muse.app": "target/widget/MuseWidgetHost.app"
       }
     }
   }

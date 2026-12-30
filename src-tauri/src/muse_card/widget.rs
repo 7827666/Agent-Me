@@ -13,9 +13,15 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager, State, Webview};
 use url::Url;
 
-extern "C" {
-  fn agentme_widget_installed() -> i32;
-  fn agentme_reload_widget();
+#[path = "relay.rs"]
+mod relay;
+
+// Only the selected Muse is observed for web reply completion. The latest
+// user selection expires when the widget disappears or the login changes.
+static PRIMARY: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn watching() -> Option<String> {
+  PRIMARY.lock().ok()?.clone()
 }
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -27,12 +33,22 @@ static SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Snapshot {
   language: String,
+  #[serde(default = "first_page")]
+  page: usize,
+  #[serde(default = "first_page")]
+  pages: usize,
   sessions: Vec<Session>,
+  #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+  next_route: Option<String>,
+  #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+  preview_state: Option<&'static str>,
   #[serde(skip_deserializing)]
   preview: Option<String>,
   #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
   valid_until: Option<u64>,
 }
+
+fn first_page() -> usize { 1 }
 
 pub(crate) struct WidgetAccount {
   pub uuid: String,
@@ -70,6 +86,8 @@ pub(crate) struct Status {
   enabled: bool,
   action: Option<&'static str>,
   uuid: Option<String>,
+  order: Vec<String>,
+  page: usize,
 }
 
 fn sensitive(s: &str) -> bool {
@@ -82,7 +100,51 @@ fn sensitive(s: &str) -> bool {
       .any(|word| word.len() >= 32 || (word.len() >= 7 && word.bytes().all(|b| b.is_ascii_digit())))
 }
 
+// Direct conversations carry Markdown. Omit link destinations and code just
+// as the web preview does. Keep filtering the remaining label and prose below.
+fn plain_text(mut text: &str) -> String {
+  let mut result = String::new();
+  while !text.is_empty() {
+    if let Some(mark) = ["```", "~~~", "`"].into_iter().find(|mark| text.starts_with(mark)) {
+      let Some((_, tail)) = text[mark.len()..].split_once(mark) else { break };
+      text = tail;
+      result.push(' ');
+      continue;
+    }
+    if let Some(label) = text.strip_prefix('[') {
+      if let Some((name, dest)) = label.split_once("](") {
+        if !name.contains(['[', ']', '\n']) {
+          result.push_str(name);
+          let mut depth = 1;
+          text = "";
+          for (index, c) in dest.char_indices() {
+            if c == '(' { depth += 1; }
+            if c == ')' { depth -= 1; }
+            if depth == 0 { text = &dest[index + 1..]; break; }
+          }
+          continue;
+        }
+      }
+    }
+    if ["https://", "http://", "www."].iter().any(|prefix|
+        text.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix))) {
+      text = text.trim_start_matches(|c: char| !c.is_whitespace());
+      result.push(' ');
+      continue;
+    }
+    if let Some(rest) = text.strip_prefix("**") {
+      text = rest;
+      continue;
+    }
+    let c = text.chars().next().unwrap();
+    result.push(c);
+    text = &text[c.len_utf8()..];
+  }
+  result
+}
+
 fn excerpt(text: &str) -> Option<String> {
+  let text = plain_text(text);
   let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
   let text: String = text.chars().filter(|c| !c.is_control() &&
     !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).collect();
@@ -98,6 +160,15 @@ fn excerpt(text: &str) -> Option<String> {
 // route. Raw account identifiers and credentials are never archived.
 fn route(uuid: &str, created: u64, auth: u64) -> String {
   format!("{:x}", Sha256::digest(format!("muse-widget:{uuid}:{created}:{auth}").as_bytes()))
+}
+
+// A double tap can arrive after the manager has published another page,
+// but before WidgetKit redraws the first one. Do not skip an unseen page.
+fn page_route<'a>(page: usize, pages: usize, routes: impl Iterator<Item = &'a str>) -> String {
+  let mut hash = Sha256::new();
+  hash.update(format!("muse-page:{page}:{pages}:"));
+  for route in routes { hash.update(route); }
+  format!("{:x}", hash.finalize())
 }
 
 impl Snapshot {
@@ -117,7 +188,8 @@ impl Snapshot {
   }
 
   fn validate(&mut self) -> bool {
-    if !matches!(self.language.as_str(), "zh-CN" | "en") || self.sessions.len() > 4 { return false; }
+    if !matches!(self.language.as_str(), "zh-CN" | "en") || self.sessions.len() > 4
+      || self.page == 0 || self.page > self.pages { return false; }
     let mut seen = std::collections::HashSet::new();
     for s in &mut self.sessions {
       if normalize_uuid(&s.uuid).as_ref() != Some(&s.uuid) || !seen.insert(s.uuid.clone())
@@ -140,6 +212,7 @@ impl Snapshot {
 fn parse_link(url: &Url) -> Option<(&'static str, String)> {
   let action = match url.host_str()? {
     "select" => "select",
+    "next" => "next",
     "open" => "open",
     "expand" => "expand",
     _ => return None,
@@ -159,7 +232,6 @@ pub(crate) fn opened(app: &AppHandle, urls: &[Url]) {
     return;
   }
   let Some(request) = parse_link(url) else { return };
-  if request.0 == "open" { crate::show_and_focus_main_window(app); }
   if let Ok(mut pending) = REQUEST.lock() { *pending = Some(request); }
   let _ = app.emit_to(MANAGER, "muse-widget-request", ());
 }
@@ -197,10 +269,84 @@ fn store(path: &Path, bytes: Option<&[u8]>) -> io::Result<bool> {
 
 fn commit(path: &Path, data: Option<&[u8]>) -> Result<(), String> {
   if store(path, data).map_err(|_| "Widget cache unavailable")? {
-    // SAFETY: no pointers cross this bridge; WidgetCenter schedules its own work.
-    unsafe { agentme_reload_widget() };
+    relay::reload();
   }
   Ok(())
+}
+
+// Read only the visible order after a restart. Neither the cached avatar nor
+// the preview is trusted as manager data. Re-key every slot against live logins.
+#[derive(Deserialize)]
+struct StoredPage {
+  sessions: Vec<StoredSlot>,
+  #[serde(default = "first_page")]
+  page: usize,
+  #[serde(default = "first_page")]
+  pages: usize,
+}
+#[derive(Deserialize)]
+struct StoredSlot { route: String }
+
+impl StoredPage {
+  fn read(path: &Path) -> Option<Self> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 256 * 1024 { return None; }
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+  }
+
+  fn resolve(&self, accounts: &[WidgetAccount], request: Option<(&'static str, String)>) -> Status {
+    let mut result = Status { enabled: true, page: 1, ..Status::default() };
+    if self.sessions.is_empty() || self.sessions.len() > 4 || self.page == 0 || self.page > self.pages {
+      return result;
+    }
+    for slot in &self.sessions {
+      let id = accounts.iter().find(|a| a.route() == slot.route).map(|a| &a.uuid);
+      if let Some(id) = id {
+        if !result.order.contains(id) { result.order.push(id.clone()); }
+      }
+    }
+    if result.order.len() != self.sessions.len() {
+      result.order.clear();
+      return result;
+    }
+    result.page = self.page;
+    if let Some((action, route)) = request {
+      if action == "next" {
+        if self.pages > 1 && route == page_route(self.page, self.pages, self.sessions.iter().map(|s| s.route.as_str())) {
+          result.action = Some(action);
+          result.uuid = result.order.first().cloned();
+        }
+      } else if let Some(index) = self.sessions.iter().position(|s| s.route == route) {
+        let allowed = match action {
+          "select" => index > 0,
+          "open" | "expand" => index == 0,
+          _ => false,
+        };
+        if allowed {
+          result.action = Some(action);
+          result.uuid = Some(result.order[index].clone());
+        }
+      }
+    }
+    result
+  }
+}
+
+// WebKit can pause JavaScript timers indefinitely when the manager is hidden.
+// Native events still reach that webview. One clock serves all widget copies,
+// including the first one added while the manager is out of sight.
+fn start_clock(app: &AppHandle) {
+  static CLOCK: std::sync::Once = std::sync::Once::new();
+  CLOCK.call_once(|| {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+      loop {
+        let seconds = if INSTALLED.load(Ordering::Acquire) { 25 } else { 10 };
+        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+        let _ = app.emit_to(MANAGER, "muse-widget-request", ());
+      }
+    });
+  });
 }
 
 #[tauri::command]
@@ -209,28 +355,56 @@ pub(crate) async fn muse_widget_status(
 ) -> Result<Status, String> {
   require(&webview, MANAGER)?;
   let _guard = SYNC.lock().await;
-  INSTALLED.store(false, Ordering::Release);
-  // SAFETY: the bridge returns a plain status from WidgetCenter. Its bounded wait runs off main.
-  let presence = tauri::async_runtime::spawn_blocking(|| unsafe { agentme_widget_installed() })
-    .await.unwrap_or(-1);
-  let enabled = presence == 1;
-  INSTALLED.store(enabled, Ordering::Release);
+  let host = app.clone();
+  let presence = tauri::async_runtime::spawn_blocking(move || relay::installed(host)).await.ok().flatten();
+  INSTALLED.store(presence == Some(true), Ordering::Release);
+  if presence.is_some() || relay::bundled() { start_clock(&app); }
+  let Some(enabled) = presence else {
+    // Keep a good snapshot on transient failures, but never retain a
+    // signed-out profile just because WidgetCenter is still unavailable.
+    if let Ok(mut primary) = PRIMARY.lock() { *primary = None; }
+    let path = cache(&app)?;
+    if let Some(page) = StoredPage::read(&path) {
+      if !page.sessions.is_empty() && page.resolve(&mgr.widget_accounts().await, None).order.is_empty() {
+        commit(&path, None)?;
+      }
+    }
+    return Err("Widget status unavailable".into());
+  };
   let request = REQUEST.lock().ok().and_then(|mut pending| pending.take());
+  let path = cache(&app)?;
   if !enabled {
-    commit(&cache(&app)?, None)?;
+    if let Ok(mut primary) = PRIMARY.lock() { *primary = None; }
+    commit(&path, None)?;
     return Ok(Status::default());
   }
-  if let Some((action, token)) = request {
-    if let Some(account) = mgr.widget_accounts().await.into_iter().find(|a| a.route() == token) {
-      return Ok(Status { enabled, action: Some(action), uuid: Some(account.uuid) });
-    }
+  if let Some(page) = StoredPage::read(&path) {
+    let status = page.resolve(&mgr.widget_accounts().await, request);
+    if status.action == Some("open") { crate::show_and_focus_main_window(&app); }
+    return Ok(status);
   }
-  Ok(Status { enabled, ..Status::default() })
+  Ok(Status { enabled, page: 1, ..Status::default() })
+}
+
+fn try_selected_web(app: AppHandle, mgr: Arc<SessionManager>, uuid: String, route: String) {
+  tauri::async_runtime::spawn(async move {
+    if watching().as_ref() != Some(&uuid)
+      || !mgr.widget_accounts().await.iter().any(|a| a.uuid == uuid && a.route() == route)
+      || mgr.prewarm_muse_card(&app, &uuid).await.is_err() { return; }
+    // Page creation and mounted chat are separate. No hover, timer or page
+    // navigation may prewarm another account.
+    for delay in [2, 5, 9] {
+      tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+      if watching().as_ref() != Some(&uuid) || !INSTALLED.load(Ordering::Acquire) { break; }
+      let _ = app.emit_to(MANAGER, "muse-widget-request", ());
+    }
+  });
 }
 
 #[tauri::command]
 pub(crate) async fn publish_muse_widget(
   app: AppHandle, webview: Webview, mgr: State<'_, Arc<SessionManager>>, mut snapshot: Snapshot,
+  selected: Option<bool>,
 ) -> Result<(), String> {
   require(&webview, MANAGER)?;
   let _guard = SYNC.lock().await;
@@ -239,15 +413,33 @@ pub(crate) async fn publish_muse_widget(
   let eligible = mgr.widget_accounts().await;
   for s in &mut snapshot.sessions {
     let Some(account) = eligible.iter().find(|a| a.uuid == s.uuid && a.created == s.created_at_ms) else {
+      if let Ok(mut primary) = PRIMARY.lock() { *primary = None; }
       return commit(&path, None);
     };
     s.route = account.route();
   }
+  if let Ok(mut primary) = PRIMARY.lock() {
+    *primary = snapshot.sessions.first().map(|s| s.uuid.clone());
+  }
   if let Some(first) = snapshot.sessions.first() {
-    snapshot.preview = mgr.widget_last_reply(&app, &first.uuid).await.as_deref().and_then(excerpt);
+    let reply = mgr.widget_last_reply(&app, &first.uuid).await;
+    snapshot.preview = reply.as_deref().and_then(excerpt);
+    if snapshot.preview.is_none() {
+      snapshot.preview_state = Some(if reply.is_some() { "private" }
+        else if mgr.widget_pending_reply(&first.uuid).await { "loading" }
+        else { "unavailable" });
+    }
+    if selected == Some(true) && reply.is_none() {
+      try_selected_web(app.clone(), Arc::clone(mgr.inner()), first.uuid.clone(), first.route.clone());
+    }
     // The user may have removed a profile while the webview was being queried.
-    let latest = mgr.widget_accounts().await;
-    if !snapshot.authorize(&latest) { return commit(&path, None); }
+    if !snapshot.authorize(&mgr.widget_accounts().await) {
+      if let Ok(mut primary) = PRIMARY.lock() { *primary = None; }
+      return commit(&path, None);
+    }
+  }
+  if snapshot.pages > 1 && !snapshot.sessions.is_empty() {
+    snapshot.next_route = Some(page_route(snapshot.page, snapshot.pages, snapshot.sessions.iter().map(|s| s.route.as_str())));
   }
   let bytes = serde_json::to_vec(&snapshot).map_err(|_| "Invalid widget snapshot")?;
   commit(&path, Some(&bytes))
@@ -282,7 +474,7 @@ mod tests {
       assert!(serde_json::from_value::<Snapshot>(forged).is_err());
     }
     let mut forged = input();
-    for field in ["preview", "validUntil"] {
+    for field in ["preview", "validUntil", "nextRoute"] {
       forged[field] = json!("not allowed");
       assert!(serde_json::from_value::<Snapshot>(forged.clone()).is_err());
       forged = input();
@@ -333,7 +525,7 @@ mod tests {
     let token = route(ID, 1, 1);
     assert_ne!(token, route(ID, 1, 2));
     assert_ne!(token, route(ID, 2, 1));
-    for action in ["select", "expand", "open"] {
+    for action in ["select", "next", "expand", "open"] {
       let url = Url::parse(&format!("agentme-widget://{action}/{token}")).unwrap();
       assert_eq!(parse_link(&url), Some((action, token.clone())));
     }
@@ -344,6 +536,63 @@ mod tests {
     ] {
       assert!(parse_link(&Url::parse(&bad).unwrap()).is_none());
     }
+  }
+
+  #[test]
+  fn only_the_published_page_can_request_navigation() {
+    let mut accounts = [ID, "b", "c"].map(|id| WidgetAccount {
+      uuid: id.into(), created: 10, auth: 9, expires: None,
+    });
+    let page = StoredPage { page: 2, pages: 3, sessions: accounts[..2].iter()
+      .map(|a| StoredSlot { route: a.route() }).collect() };
+    let next = |p| page_route(p, 3, page.sessions.iter().map(|s| s.route.as_str()));
+    let status = page.resolve(&accounts, Some(("next", next(2))));
+    assert_eq!(status.action, Some("next"));
+    assert_eq!(status.uuid.as_deref(), Some(ID));
+    for invalid in [next(1), accounts[0].route(), accounts[1].route(), page_route(2, 3, [accounts[2].route().as_str()].into_iter())] {
+      assert!(page.resolve(&accounts, Some(("next", invalid))).action.is_none());
+    }
+    for (action, index) in [("open", 0), ("expand", 0), ("select", 1)] {
+      let status = page.resolve(&accounts, Some((action, accounts[index].route())));
+      assert_eq!(status.uuid.as_ref(), Some(&accounts[index].uuid));
+      assert_eq!(status.action, Some(action));
+      assert_eq!(status.order, vec![ID, "b"]);
+      assert_eq!(status.page, 2);
+      assert!(page.resolve(&accounts, Some((action, accounts[1-index].route()))).action.is_none());
+    }
+    let stale = accounts[1].route();
+    assert!(page.resolve(&accounts, Some(("select", accounts[2].route()))).action.is_none());
+    accounts[1].auth += 1;
+    let status = page.resolve(&accounts, Some(("select", stale)));
+    assert!(status.action.is_none() && status.order.is_empty());
+  }
+
+  #[test]
+  fn accepts_a_page_but_never_a_manager_supplied_reply_or_state() {
+    let mut data = input();
+    data["page"] = json!(2);
+    data["pages"] = json!(3);
+    let mut result = serde_json::from_value::<Snapshot>(data.clone()).unwrap();
+    assert!(result.validate());
+    let stored = serde_json::to_value(result).unwrap();
+    assert_eq!(stored["page"], 2);
+    assert_eq!(stored["pages"], 3);
+    for bad in [0, 4] {
+      data["page"] = json!(bad);
+      assert!(!serde_json::from_value::<Snapshot>(data.clone()).unwrap().validate());
+    }
+    data["previewState"] = json!("loading");
+    assert!(serde_json::from_value::<Snapshot>(data).is_err());
+  }
+
+  #[test]
+  fn keeps_the_reply_but_excludes_link_destinations_and_code() {
+    assert_eq!(excerpt("我选 **山间小路**。\n[路线图](https://example.invalid/?ref=private)").as_deref(),
+      Some("我选 山间小路。 路线图"));
+    assert_eq!(excerpt("已经做好了。\n```js\nconst hidden = 1\n```").as_deref(), Some("已经做好了。"));
+    assert_eq!(excerpt("可以出发了。 https://example.invalid/route?q=x").as_deref(), Some("可以出发了。"));
+    assert_eq!(excerpt("下周计划\n密码 abc"), None);
+    assert_eq!(excerpt("`sensitive`"), None);
   }
 
   #[test]

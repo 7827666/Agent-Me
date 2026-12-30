@@ -3768,6 +3768,7 @@ pub fn run() {
           .min_inner_size(760.0, 520.0);
         #[cfg(target_os = "macos")]
         let main_window_builder = main_window_builder
+          .visible(!std::env::args_os().any(|arg| arg == "--muse-widget-background"))
           .title_bar_style(tauri::TitleBarStyle::Overlay)
           .hidden_title(true);
         #[cfg(windows)]

@@ -4,6 +4,9 @@ use super::*;
 use serde_json::{json, Value};
 
 const MAX_MESSAGES: usize = 240;
+const CARD_WEB: &str = concat!(include_str!("muse_card_web.js"), "\n(false)");
+#[cfg(target_os = "macos")]
+const WIDGET_WEB: &str = concat!(include_str!("muse_card_web.js"), "\n(true)");
 
 fn empty(uuid: &str, source: &str) -> Value {
   json!({ "uuid": uuid, "source": source, "topic": null, "topicId": null,
@@ -101,7 +104,43 @@ fn current_chat<'a>(store: &'a AccountsStoreFile, key: &AccountKey) -> Option<&'
 #[cfg(target_os = "macos")]
 use crate::muse_card::widget::WidgetAccount;
 
-// WidgetKit never warms an account or reads a draft. Use the same identity
+#[cfg(target_os = "macos")]
+fn widget_account<'a>(locked: &'a InnerState, key: &AccountKey) -> Option<&'a AccountRecord> {
+  let account = verified_account(locked, key)?;
+  if !resolve_provider(&key.provider_id).is_some_and(|p| p.info.enabled)
+    || account.cookie_expires_at_ms.is_some_and(|v| v > 0 && v <= now_ms()) { return None; }
+  Some(account)
+}
+
+#[cfg(target_os = "macos")]
+fn widget_target(locked: &InnerState, key: &AccountKey, account: &AccountRecord) -> Option<WebTarget> {
+  if locked.pending_open_urls.contains_key(key) { return None; }
+  // On macOS __maamSetSuspended pauses media and animations; the loaded
+  // transcript is still readable. Do not resume or focus the WebView.
+  web_target(locked, key, account)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn widget_direct_reply(store: &AccountsStoreFile, key: &AccountKey) -> Option<String> {
+  let msg = current_chat(store, key)?.messages.last()?;
+  if msg.role != "assistant" || msg.status != GroupReplyStatus::Done || msg.pending_approval.is_some()
+    || msg.sender.as_ref().is_some_and(|sender| sender != key) || msg.content.trim().is_empty() {
+    return None;
+  }
+  Some(msg.content.chars().take(512).collect())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn widget_web_reply(raw: &Value) -> Option<String> {
+  // The preview probe returns only its explicit assistant attribution and
+  // bounded text. Never accept a transcript or trust a page-supplied route.
+  if raw.as_object()?.len() != 2 || raw["role"] != "assistant" { return None; }
+  let body = raw["content"].as_str()?;
+  if body.len() > 2048 || body.trim().is_empty() || body.chars().count() > 512 { return None; }
+  Some(body.to_owned())
+}
+
+// This observation never warms a WebView or reads a draft. Use the same identity
 // checks as the floating card, additionally excluding signed-out / expired slots.
 #[cfg(target_os = "macos")]
 impl SessionManager {
@@ -124,27 +163,35 @@ impl SessionManager {
     }).collect()
   }
 
-  pub(crate) async fn widget_last_reply(&self, app: &tauri::AppHandle, uuid: &str) -> Option<String> {
+  pub(crate) async fn widget_last_reply(
+    &self, app: &tauri::AppHandle, uuid: &str,
+  ) -> Option<String> {
     let key = AccountKey { provider_id: ProviderId::muse(), uuid: normalize_uuid(uuid)? };
-    {
+    let target = {
       let locked = self.inner.lock().await;
-      let account = verified_account(&locked, &key)?;
+      let account = widget_account(&locked, &key)?;
       if Self::uses_native_direct_stage(account) {
-        let msg = current_chat(&locked.store, &key)?.messages.last()?;
-        return (msg.role == "assistant" && msg.status == GroupReplyStatus::Done
-          && msg.pending_approval.is_none()).then(|| msg.content.chars().take(512).collect());
+        return widget_direct_reply(&locked.store, &key);
       }
-      if locked.warm_pool.get(&key)?.suspended.load(Ordering::Acquire) { return None; }
+      widget_target(&locked, &key, account)?
+    };
+    let raw = target.read(app, WIDGET_WEB).await?;
+    let locked = self.inner.lock().await;
+    let account = widget_account(&locked, &key)?;
+    if widget_target(&locked, &key, account)? != target { return None; }
+    widget_web_reply(&raw)
+  }
+
+  pub(crate) async fn widget_pending_reply(&self, uuid: &str) -> bool {
+    let key = AccountKey { provider_id: ProviderId::muse(), uuid: uuid.to_owned() };
+    let locked = self.inner.lock().await;
+    let Some(account) = widget_account(&locked, &key) else { return false };
+    if Self::uses_native_direct_stage(account) {
+      current_chat(&locked.store, &key).and_then(|c| c.messages.last()).is_some_and(|m|
+        matches!(m.status, GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming))
+    } else {
+      locked.warm_pool.get(&key).is_some_and(|entry| entry.reply_pending_until_ms > now_ms())
     }
-    // muse_card_history revalidates the WebView identity, URL and account after evaluation.
-    let data = self.muse_card_history(app, uuid, 1).await.ok()?;
-    let msg = data["messages"].as_array()?.last()?;
-    // Only a complete, explicitly attributed assistant response can be
-    // archived on the desktop. Don't publish streaming/approval/draft states.
-    if msg["role"] != "assistant" || data["source"] != "web" || data["allowChoices"] != true {
-      return None;
-    }
-    Some(msg["content"].as_str()?.chars().take(512).collect())
   }
 }
 
@@ -261,9 +308,20 @@ fn web_target(locked: &InnerState, key: &AccountKey, account: &AccountRecord) ->
   })
 }
 
-// The remote page supplies only an editor index and a change detector. Bind it
-// to a local account, page instance, navigation and login before offering a reply.
 impl WebTarget {
+  // The manager lock must be released during the callback. Callers also
+  // recheck the login, WebView instance and navigation under that lock.
+  async fn read(&self, app: &tauri::AppHandle, script: &'static str) -> Option<Value> {
+    let view = app.get_webview(&self.label)?;
+    let url = view.url().ok().filter(verified_page)?;
+    if view.window().label() != "main" { return None; }
+    let raw = SessionManager::eval_json_callback(&view, script).await?;
+    if view.window().label() != "main" || view.url().ok().as_ref() != Some(&url) { return None; }
+    Some(raw)
+  }
+
+  // Bind the editor index and change detector to the account, WebView,
+  // navigation and login before offering a reply.
   fn revision(&self, uuid: &str, raw: &Value) -> Option<String> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     if !raw.get("canSend")?.as_bool()? { return None; }
@@ -280,7 +338,7 @@ impl WebTarget {
 fn reply_script(page_revision: &str, text: &str) -> Result<String, String> {
   let encoded = |s: &str| serde_json::to_string(s).map_err(|_| "invalid".to_string());
   Ok(format!("{}(() => (\n{}\n), {}, {})",
-    include_str!("muse_card_web_send.js"), include_str!("muse_card_web.js"),
+    include_str!("muse_card_web_send.js"), CARD_WEB,
     encoded(page_revision)?, encoded(text)?))
 }
 
@@ -307,15 +365,7 @@ impl SessionManager {
       target
     };
 
-    // A callback can outlive an account removal, a login, a navigation or an eviction.
-    // Release the manager lock while WebKit / WebView2 evaluates the fixed script.
-    let Some(view) = app.get_webview(&target.label) else { return Ok(unavailable()) };
-    let Some(url) = view.url().ok().filter(verified_page) else { return Ok(unavailable()) };
-    if view.window().label() != "main" { return Ok(unavailable()); }
-    let result = Self::eval_json_callback(&view, include_str!("muse_card_web.js")).await;
-    if view.window().label() != "main" || view.url().ok().as_ref() != Some(&url) {
-      return Ok(unavailable());
-    }
+    let result = target.read(app, CARD_WEB).await;
     {
       let locked = self.inner.lock().await;
       let Some(acc) = verified_account(&locked, &key) else {
@@ -347,7 +397,7 @@ impl SessionManager {
     let view = app.get_webview(&target.label).ok_or("unavailable")?;
     let url = view.url().ok().filter(verified_page).ok_or("unavailable")?;
     if view.window().label() != "main" { return Err("unavailable".into()); }
-    let raw = Self::eval_json_callback(&view, include_str!("muse_card_web.js")).await.ok_or("stale")?;
+    let raw = Self::eval_json_callback(&view, CARD_WEB).await.ok_or("stale")?;
     if target.revision(&key.uuid, &raw).as_deref() != Some(revision) { return Err("stale".into()); }
     let script = reply_script(raw["revision"].as_str().ok_or("stale")?, text)?;
     // Prevent another desktop/group operation from competing for this composer.
@@ -531,6 +581,50 @@ mod tests {
     }));
     store.cue_direct_chats[3].messages.clear();
     assert_eq!(direct_history(&store, &key(), 60, None)["messages"], json!([]));
+  }
+
+  #[test]
+  fn widget_accepts_only_an_attributed_preview_not_a_transcript() {
+    let valid = json!({"role":"assistant","content":"普通回复"});
+    assert_eq!(widget_web_reply(&valid).as_deref(), Some("普通回复"));
+    for bad in [
+      Value::Null, json!({"role":"user","content":"问题"}),
+      json!({"role":"assistant","content":"  "}),
+      json!({"role":"assistant","content":"好".repeat(513)}),
+      json!({"messages":[valid], "allowChoices":true}),
+      json!({"role":"assistant","content":"答","status":"streaming"}),
+      json!({"role":"assistant","content":"答","uuid":"b"}),
+    ] {
+      assert_eq!(widget_web_reply(&bad), None);
+    }
+  }
+
+  #[test]
+  fn widget_direct_only_reads_the_selected_current_completed_tail() {
+    let mut store = direct_store();
+    let key = key();
+    let reply = json!({"id":"last","role":"assistant","status":"done","sender":key,"content":"新回复"});
+    store.cue_direct_chats = serde_json::from_value(json!([
+      {"providerId":"muse","accountUuid":"b","messages":[{"id":"b","role":"assistant","content":"其他账号"}]},
+      {"providerId":"hark","accountUuid":"a","messages":[{"id":"c","role":"assistant","content":"其他服务"}]},
+      {"providerId":"muse","accountUuid":"a","activeTopicId":"current",
+       "archivedTopics":[{"id":"before","title":"Previous","messages":[{"id":"d","role":"assistant","content":"已归档"}]}],
+       "messages":[{"id":"first","role":"assistant","content":"旧回复"}, reply]}
+    ])).unwrap();
+    assert_eq!(widget_direct_reply(&store, &key).as_deref(), Some("新回复"));
+    for (name, value) in [
+      ("role", json!("user")), ("content", json!("")), ("status", json!("sending")),
+      ("status", json!("streaming")), ("status", json!("waiting_approval")), ("status", json!("error")),
+      ("pendingApproval", json!({"provider":"muse","approvalId":"pending","summary":"待确认"})),
+      ("sender", json!({"providerId":"muse","uuid":"b"})),
+    ] {
+      let mut changed = reply.clone();
+      changed[name] = value;
+      store.cue_direct_chats[2].messages[1] = serde_json::from_value(changed).unwrap();
+      assert_eq!(widget_direct_reply(&store, &key), None);
+    }
+    store.cue_direct_chats[2].messages.clear();
+    assert_eq!(widget_direct_reply(&store, &key), None);
   }
 
   #[test]

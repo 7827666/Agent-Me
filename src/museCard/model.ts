@@ -17,6 +17,8 @@ export interface CardSession {
   resetAt: number | null;
   node: string;
   offline: boolean;
+  unread?: number;
+  unreadVersion?: string;
 }
 
 export interface CardSnapshot {
@@ -88,7 +90,10 @@ function remainingAmount(raw: string | null | undefined): string {
   return balance?.[1]?.trim().replace(/\s*[%％]/, "%") || "—";
 }
 
-export function projectCard(state: ManagerSnapshot, theme: CardSnapshot["theme"]): CardSnapshot {
+export function projectCard(
+  state: ManagerSnapshot, theme: CardSnapshot["theme"], unread?: (uuid: string) => number,
+  unreadVersion?: (uuid: string) => string | undefined,
+): CardSnapshot {
   const enabled = state.providers.some(p => p.id === "muse" && p.enabled);
   const accounts = enabled ? state.accounts.filter(a => a.providerId === "muse") : [];
   const names = accounts.map((a, i) => safeLabel(sidebarAccountName(a), "Muse " + (i + 1)));
@@ -110,9 +115,13 @@ export function projectCard(state: ManagerSnapshot, theme: CardSnapshot["theme"]
     const reset = offline ? "" : formatShortResetText(d?.planSubtext ?? null)
       .replace(/^resets?\s+/i, "").replace(/(.+?)\s*重置$/u, "$1").trim();
     const name = names[i];
+    const count = offline ? 0 : unread?.(a.uuid) ?? 0;
     return {
       uuid: a.uuid, name: counts.get(name)! > 1 ? name + " " + (i + 1) : name,
       avatar: inlineAvatar(a), value, percent, extra, offline,
+      // Cap at the largest value needed for a 99+ badge.
+      unread: Number.isSafeInteger(count) && count > 0 ? Math.min(count, 100) : 0,
+      unreadVersion: count > 0 ? unreadVersion?.(a.uuid) : undefined,
       observedAt: d?.observedAtMs ?? null,
       resetAt: !offline && d?.planResetAtMs && Number.isSafeInteger(d.planResetAtMs)
         && d.planResetAtMs > 1e12 && d.planResetAtMs < 8.64e15 ? d.planResetAtMs : null,
