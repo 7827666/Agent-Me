@@ -1,4 +1,5 @@
 import AppKit
+import Security
 import WidgetKit
 
 // The widget belongs to this windowless accessory. A Link activates its
@@ -56,17 +57,42 @@ final class MuseRelay: NSObject, NSApplicationDelegate {
             && text == "agentme-widget://\(action)/\(token)"
     }
 
+    // A desktop widget can still belong to a different copy of AgentMe.
+    // Starting that copy would send SHOW to the main instance and lose the
+    // selected session. Only pass links to the same signed application.
+    private static func manager(_ container: URL, id: String) -> URL? {
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+            .filter { !$0.isTerminated }
+        if running.isEmpty { return container }
+        guard running.count == 1, let app = running.first, let url = app.bundleURL else { return nil }
+        if url.standardizedFileURL == container.standardizedFileURL { return container }
+        let helper = url.appendingPathComponent("Contents/Helpers/AgentMe Muse.app")
+        guard Bundle(url: helper)?.bundleIdentifier == id + ".MuseWidgetHost" else { return nil }
+        let attributes = [kSecGuestAttributePid as String: app.processIdentifier] as CFDictionary
+        var original: SecStaticCode?
+        var requirement: SecRequirement?
+        var other: SecCode?
+        guard SecStaticCodeCreateWithPath(container as CFURL, [], &original) == errSecSuccess,
+              let original,
+              SecCodeCopyDesignatedRequirement(original, [], &requirement) == errSecSuccess,
+              let requirement,
+              SecCodeCopyGuestWithAttributes(nil, attributes, [], &other) == errSecSuccess,
+              let other, SecCodeCheckValidity(other, [], requirement) == errSecSuccess,
+              !app.isTerminated else { return nil }
+        return url
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
         guard urls.count == 1, let url = urls.first, Self.accepts(url) else { return }
         if connected {
             Self.report(url.absoluteString)
             return
         }
-        // Use precisely the containing AgentMe, even if several builds exist.
-        let host = Bundle.main.bundleURL.deletingLastPathComponent()
+        let container = Bundle.main.bundleURL.deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
-        guard let id = Bundle(url: host)?.bundleIdentifier,
-              Bundle.main.bundleIdentifier == id + ".MuseWidgetHost" else { return }
+        guard let id = Bundle(url: container)?.bundleIdentifier,
+              Bundle.main.bundleIdentifier == id + ".MuseWidgetHost",
+              let host = Self.manager(container, id: id) else { return }
         let options = NSWorkspace.OpenConfiguration()
         // A portrait link can be stale. The manager will bring its window
         // forward only after verifying the login and the displayed page.

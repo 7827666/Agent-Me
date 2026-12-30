@@ -19,13 +19,25 @@ function setup(platform, language, listWidth, railVisible) {
     state.accounts.push({ providerId: "muse", uuid: "sample", alias: "Example", authState: "authenticated" });
     localStorage.setItem("maam_unread_counts_v1", JSON.stringify({ "acc:muse:sample": 100 }));
   }
+  if (platform === "macos") {
+    state.accounts = ["first", "second"].map(uuid => ({
+      uuid, providerId: "muse", authState: "authenticated", alias: uuid, createdAtMs: 100,
+    }));
+    state.activeAccount = { providerId: "muse", uuid: "first" };
+    calls.widget = { enabled: true, page: 1, order: ["second", "first"] };
+  }
   calls.emit = (event, payload) => listeners.get(event)({payload});
   window.__TAURI_INTERNALS__ = {
     transformCallback: cb => cb,
     async invoke(command, args) {
       calls.push(command);
       if (command === "plugin:event|listen") return listeners.set(args.event, args.handler);
-      if (command === "publish_muse_card") calls.session = args.snapshot.sessions[0];
+      if (command === "muse_widget_status") return structuredClone(calls.widget);
+      if (command === "show_muse_card") calls.fromWidget = args?.fromWidget;
+      if (command === "publish_muse_card") {
+        calls.session = args.snapshot.sessions[0];
+        calls.snapshot = args.snapshot;
+      }
       if (command === "get_manager_state") return structuredClone(state);
       if (command === "set_modal_active") return { ...state, modalActive: args.active };
       return null;
@@ -82,6 +94,23 @@ async function test(calls, platform, language, listWidth, railVisible) {
     input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     await wait(() => opened() === count + 1);
     check(!input(), "dismiss command palette");
+  }
+  if (platform === "macos") {
+    // The desktop widget can retain another conversation across restarts.
+    // A tap must change the already-open card, without switching the manager.
+    await wait(() => calls.includes("publish_muse_widget"));
+    calls.emit("muse-card-ready");
+    await wait(() => calls.snapshot?.activeUuid === "first");
+    const count = opened();
+    calls.widget = { ...calls.widget, action: "expand", uuid: "second" };
+    calls.emit("muse-widget-request");
+    await wait(() => opened() === count + 1);
+    check(calls.fromWidget === true && !calls.snapshot.widgetTarget, "wait for the card to expand");
+    calls.emit("muse-card-ready");
+    await wait(() => calls.snapshot?.widgetTarget === "second");
+    check(calls.snapshot.activeUuid === "first", "the main session stays selected");
+    calls.emit("muse-card-ready");
+    await wait(() => !calls.snapshot.widgetTarget);
   }
   check(!calls.some(c => ["switch_account", "dictate_muse_card", "send_muse_card_reply"].includes(c)),
     "opening the card must not switch the client or send anything");
