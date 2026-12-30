@@ -137,6 +137,17 @@ async function check(read, submit, preview, install) {
   equal(chat({extra:bubble(full+"\n"+options)}).current().allowChoices,false,"line break at the exact read boundary");
   const partial = chat({ extra: bubble("密码重置后将删除所有文件\n" + options) }).current();
   equal(partial.messages.at(-1).content, options, "warning was filtered");
+  for (const marker of ["pending-attachment", "pending-upload", "upload-progress", "attachment-preview"]) {
+    const file = '<div class="' + marker + '">待上传</div>';
+    const queued = chat({extra:'<div data-sender="assistant">' + file + '</div>' + bubble(options)});
+    const state = queued.current();
+    equal([state.canSend, state.allowChoices, queued.attempt(state.revision), queued.events.length],
+      [false, false, false, 0], "a sender label cannot identify a historical file " + marker);
+    if (marker !== "attachment-preview") {
+      const active = chat({extra:bubble(file) + bubble(options)});
+      equal(active.current().canSend, false, "pending upload takes precedence over a message marker " + marker);
+    }
+  }
   const pendingFile = chat({ before: '<div class="attachment-preview">queued document</div>' });
   const blocked = pendingFile.attempt(pendingFile.current().revision);
   const disabled = chat({ url: "https://muse.ai/chat/off", disabled: true });
@@ -307,6 +318,27 @@ async function check(read, submit, preview, install) {
   const rows = '<div class="text-center">昨天</div>' + mine("新问题") + second;
   const both = [user("新问题"), bot("第一段\n第二段！")];
   const rootUrl = "https://muse.ai/";
+  // A layout class mentioning the sidebar can sit above the entire chat.
+  // Exclude the actual sidebar, including logs nested within it.
+  const layout = (body, attrs = "") => '<div class="flex group/sidebar-wrapper" ' + attrs + '>' + body + '</div>';
+  const rail = '<div class="chat-sidebar">' + hatch(answer(para("侧栏内容"))) + '</div>';
+  const editor = '<form><textarea>未发出的草稿</textarea><button>发送</button></form>';
+  const workspace = layout(rail + hatch(rows) + editor);
+  equal(run(workspace, rootUrl).messages, both, "the shell must not hide the actual transcript");
+  equal(summary(workspace, rootUrl), both[1], "widget must see the same reply, not the sidebar");
+  equal(summary(layout(hatch(rows), 'aria-busy="true"'), rootUrl), null, "wait for the current reply");
+  equal(summary(layout(hatch(rows), 'aria-busy="false"'), rootUrl), both[1], "resume when the page settles");
+  for (const hidden of [
+    layout(transcript + '<div hidden>' + hatch(rows) + '</div>'),
+    '<div class="group/sidebar-wrapper mobile-Sidebar">' + hatch(rows) + '</div>',
+    layout(rail), layout(hatch(rows), 'data-testid="sidebar"'), layout(hatch(rows), 'role="complementary"'),
+    layout(hatch(rows), "data-private"), layout(hatch(rows), 'aria-hidden="true"'),
+    '<div class="group/sidebar-wrapper sidebar">' + hatch(rows) + "</div>",
+    '<aside>' + workspace + "</aside>", layout(hatch(rows) + hatch(rows)),
+  ]) {
+    equal(run(hidden, rootUrl), empty, "hidden, private, ambiguous or sidebar transcript");
+    equal(summary(hidden, rootUrl), null, "no preview from a non-chat pane");
+  }
   const annotated = chat({ extra: bubble(options) });
   const annotatedFeed = annotated.f.querySelector('[data-testid="message-list"]');
   annotatedFeed.className = "hatch-chat-scrollbar";
@@ -345,10 +377,17 @@ async function check(read, submit, preview, install) {
   equal(summary(hatch(rows + mine("还在等")), rootUrl), null, "never show the user or old reply as latest");
   equal(summary(hatch(rows + '<div data-private>' + second + '</div>'), rootUrl), null, "private last message");
   equal(summary(hatch(rows + '<div data-streaming="true">' + second + '</div>'), rootUrl), null, "unfinished native block");
+  equal(run(hatch(rows + answer(para("验证码") + para("示例数字"))), rootUrl).messages, both,
+    "a sensitive reply can be split across blocks");
+  for (const role of ["tool", "system"]) {
+    const attr = 'data-sender="' + role + '"';
+    equal(run(hatch(rows + '<div ' + attr + '>' + second + '</div>'), rootUrl).messages, both, "omit non-chat messages " + role);
+    equal(run(list('<div ' + attr + '>内部事件</div>')), empty, "a sender marker cannot expose " + role);
+  }
   equal(summary(hatch(rows + answer(para("密码：") + para("12345"))), rootUrl), null, "no partial sensitive preview");
   equal(summary(hatch(rows + '<div data-hatch-approval-surface="panel">' + second + '</div>'), rootUrl), null, "approval panel");
   // Keep the same live log mounted, as in a WebView after the user sends.
-  fixture.innerHTML = hatch(rows);
+  fixture.innerHTML = layout(hatch(rows));
   const log = fixture.querySelector('[role="log"]');
   const loc = new URL(rootUrl);
   log.insertAdjacentHTML("beforeend", mine("新发的一句"));
@@ -472,7 +511,7 @@ async function check(read, submit, preview, install) {
   }
   // Invoke the actual page watcher as Rust does. The timer never fires in
   // this fixture, modelling a background tab where WebKit suspends timers.
-  fixture.innerHTML = hatch(rows) + '<textarea aria-label="Message Muse"></textarea>';
+  fixture.innerHTML = layout(hatch(rows) + rail + '<textarea aria-label="Message Muse"></textarea>');
   const watcherUrl = new URL("https://muse.ai/thread/main");
   let now = 10000;
   const waitForMutation = async () => { await Promise.resolve(); now += 3000; };
@@ -484,6 +523,7 @@ async function check(read, submit, preview, install) {
     field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     field.value = "";
     equal(window.__maamWebReplyTracker.pending, true, "watcher armed");
+    equal(window.__maamWebReplyTracker.sentNorm, "", "Hatch watcher does not store the sent text");
   };
   const activeFeed = fixture.querySelector('[role="log"]');
   for (let seq = 1; seq <= 2; seq++) {
@@ -503,12 +543,17 @@ async function check(read, submit, preview, install) {
   }
   start();
   activeFeed.insertAdjacentHTML("beforeend", mine("等待完整回复"));
-  for (const attr of ['data-hatch-chat-idea-row', 'data-sender="human"', 'data-role="tool"', 'data-sender="unknown"', 'contenteditable', 'inert']) {
+  for (const attr of ['data-hatch-chat-idea-row', 'data-sender="human"', 'data-role="tool"', 'data-sender="unknown"', 'contenteditable', 'inert',
+    'role="menuitem"', 'role="alert"', 'class="attachment"', 'class="draft"']) {
     activeFeed.insertAdjacentHTML("beforeend", '<div ' + attr + '>' + answer(para("非回复")) + '</div>');
     await waitForMutation();
     equal(pop(), null, "not an assistant update " + attr);
     activeFeed.lastElementChild.remove();
   }
+  activeFeed.insertAdjacentHTML("beforeend", para("列表外的提示"));
+  await waitForMutation();
+  equal(pop(), null, "loose text is not a new turn");
+  activeFeed.lastElementChild.remove();
   activeFeed.insertAdjacentHTML("beforeend", answer(para("未完成")));
   const evolving = activeFeed.lastElementChild;
   for (const attr of ['data-streaming="true"', 'data-status="sending"', 'data-state="queued"', 'aria-busy="true"']) {

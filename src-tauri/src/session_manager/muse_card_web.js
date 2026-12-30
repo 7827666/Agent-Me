@@ -16,6 +16,7 @@
     }
 
     const quote = ".hatch-chat-reply-context-bubble,.hatch-chat-reply-context-bubble-agent,.hatch-chat-reply-context-bubble-user";
+    const nonChat = '[data-sender="system" i],[data-sender="tool" i],[data-hatch-message="system" i],[data-hatch-message="tool" i]';
     const excluded = [
       "nav", "aside", "header", "footer", "dialog", "form", "button", "input", "textarea", "select",
       ...(widget ? [] : ["a"]), "script", "style", "noscript", "template", "svg", "iframe", "time", "audio", "video",
@@ -27,15 +28,24 @@
       "[data-hatch-avatar-host]", '[data-hatch-media-owner]', '[data-sensitive]', '[data-private]',
       '[role="status"]', '[role="alert"]', '.sr-only', '.visually-hidden', 'details:not([open])',
       '[data-message-author-role="system" i]', '[data-message-author-role="tool" i]', '[data-role="system" i]', '[data-role="tool" i]',
-      ...["sidebar", "side-panel", "settings", "login", "composer", "draft", "password", "sensitive",
+      '[data-testid*="sidebar" i]',
+      ...["side-panel", "settings", "login", "composer", "draft", "password", "sensitive",
           "attachment", "tool-call", "reasoning", "message-actions", "message-preview"].flatMap(name =>
         ['[data-testid*="' + name + '" i]', '[class*="' + name + '" i]']),
     ].join(",");
+    // The outer Muse layout names its sidebar even when wrapping the main
+    // chat. Keep side panels, controls and every other exclusion in force.
+    const layoutClass = "group/sidebar-wrapper";
+    function isSidebar(el) {
+      if (!el.matches('[class*="sidebar" i]')) return false;
+      return !el.matches("div") || !el.classList.contains(layoutClass) ||
+        Array.from(el.classList).some(c => /sidebar/i.test(c) && c !== layoutClass);
+    }
     const visible = new WeakMap();
     function allowed(el) {
       if (!el) return true;
       if (visible.has(el)) return visible.get(el);
-      let ok = !el.matches(excluded) && allowed(el.parentElement);
+      let ok = !el.matches(excluded) && !isSidebar(el) && allowed(el.parentElement);
       if (ok) {
         const css = getComputedStyle(el);
         ok = css.display !== "none" && css.visibility === "visible" &&
@@ -66,6 +76,9 @@
     const mine = ".bg-chat-user-bubble,.text-chat-user-text";
     const paragraph = ".whitespace-pre-line";
     const hatch = hatchLog(root) && !!root.querySelector(mine + "," + paragraph);
+    // A separate (possibly hidden) log elsewhere in the layout cannot
+    // vouch for an unrelated list of rows.
+    if (!hatch && root.closest('[class~="' + layoutClass + '"]')) return empty;
     const standard = [
       "[data-message-id]", "[data-message-author-role]", "[data-hatch-message-id]", "[data-hatch-message]",
       '[data-role="assistant"]', '[data-role="user"]', '[data-testid="message-bubble"]',
@@ -177,6 +190,9 @@
     const addresses = /(?:(?:https?|ftp|file|blob|data|mailto|javascript):|www\.)\S+/gi;
 
     function readText(row) {
+      // Keep excluded turns as boundaries. Skipping them in row selection
+      // could make a previous answer appear current or actionable.
+      if (row.closest(nonChat)) return { content: "", complete: false };
       // Read text nodes only after pruning controls and hidden branches.
       let text = "";
       let complete = true;
@@ -193,7 +209,7 @@
           if (child.nodeType === 3) {
             text += child.nodeValue.slice(0, 16001 - text.length);
           } else if (child.nodeType === 1) {
-            if ((hatch && child.matches("blockquote")) || !allowed(child)) { complete = false; continue; }
+            if ((hatch && child.matches("blockquote")) || child.matches(nonChat) || !allowed(child)) { complete = false; continue; }
             const block = /^(BR|P|DIV|PRE|BLOCKQUOTE|LI|TR|H[1-6])$/.test(child.tagName);
             if (block && text && !text.endsWith("\n")) text += "\n";
             const start = text.length;
@@ -223,7 +239,7 @@
       }
       const sensitive = /(?:\b(?:bearer|authorization|password|cookie|api[_ -]?key|(?:access[_ -]?|refresh[_ -]?)?token|secret)\b|\bsk-[\w-]{12,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+|密码|验证码|密钥)/i;
       // A credential can follow its label on the next line. Never archive a partial reply.
-      if (widget && sensitive.test(text)) return { content: "", complete: false };
+      if ((widget || hatch) && sensitive.test(text)) return { content: "", complete: false };
       const safe = text.split(/\r?\n/).filter(line => !sensitive.test(line)).join("\n").replace(addresses, "");
       const content = (safe.includes("@") ? safe.replace(/[^\s@]{1,80}@[^\s@.]+\.[^\s@]+/g, "") : safe).trim();
       complete = complete && text.length <= 16000 && content === text.trim() && !/[\x60]|\]\s*\(|~~~/u.test(content);
@@ -367,11 +383,12 @@
     const buttons = Array.from(document.querySelectorAll("button"));
     const visibleEditors = editors.filter(shown);
     const editor = visibleEditors.length === 1 ? visibleEditors[0] : null;
+    const pendingUpload = ["pending-attachment", "pending-upload", "upload-progress"].flatMap(name =>
+      ['[data-testid*="' + name + '" i]', '[class*="' + name + '" i]']).join(",");
     const attachments = [
       '[data-attachment-id]', '[data-upload-id]', '[data-testid*="attachment-preview" i]',
       '[data-testid*="file-chip" i]', '[class*="attachment-preview" i]', '[class*="file-chip" i]',
-      '[data-testid="attachment"]', '[class~="attachment"]', '[data-testid*="upload-progress" i]',
-      '[data-testid*="pending-upload" i]', '[class*="pending-attachment" i]',
+      '[data-testid="attachment"]', '[class~="attachment"]', pendingUpload,
     ].join(",");
     function composer() {
       if (!editor || !main || !main.contains(editor) || lists.length !== 1 || localLists.length !== 1 ||
@@ -395,7 +412,8 @@
       // ignore file previews already scoped to a mounted transcript bubble.
       for (const item of document.querySelectorAll(attachments)) {
         if (!shown(item)) continue;
-        const row = item.parentElement?.closest(message);
+        if (item.matches(pendingUpload)) return null;
+        const row = item.parentElement?.closest(standard);
         if (!row || !rows.has(row)) return null;
       }
       let send = null;

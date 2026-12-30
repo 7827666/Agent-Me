@@ -1809,12 +1809,33 @@ __MAAM_AUTO_APPROVE_WATCHER__
       // neither the user's draft nor the answer belongs in its wake-up event.
       let hatchWatch = null;
       const museVisible = el => !el.closest('[hidden],[inert],[aria-hidden="true"]') && isVisibleBox(el, 1, 1);
+      // Keep the watcher on the same chat as the reader. Muse wraps both
+      // the chat and the sidebar in a div named group/sidebar-wrapper.
+      const museNonMessage = [
+        'nav,aside,header,footer,dialog,form,button,a,textarea,input,select,script,style,template,svg,iframe,time,details:not([open])',
+        '[role="button"],[role="status"],[role="alert"],[role="textbox"],[role="navigation"],[role="complementary"]',
+        '[role="dialog"],[role="menu"],[role="menuitem"],[role="toolbar"],[role="link"],[role="search"],[aria-modal="true"]',
+        '[contenteditable]:not([contenteditable="false"]),.sr-only,.visually-hidden,[data-testid*="sidebar" i]',
+        'blockquote,pre,code,.hatch-chat-reply-context-bubble,.hatch-chat-reply-context-bubble-user',
+        '.hatch-chat-reply-context-bubble-agent,[data-hatch-chat-idea-row],[data-hatch-media-owner],[data-hatch-avatar-host]',
+        ...['side-panel','settings','login','composer','draft','password','sensitive','attachment','tool-call',
+          'reasoning','message-actions','message-preview'].flatMap(name =>
+          ['[data-testid*="' + name + '" i]', '[class*="' + name + '" i]']),
+      ].join(',');
+      const museChatNode = el => {
+        if (el.closest(museNonMessage) || !museVisible(el)) return false;
+        const selector = '[class*="sidebar" i]';
+        for (let p = el.closest(selector); p; p = p.parentElement?.closest(selector)) {
+          if (!p.matches('div') || Array.from(p.classList).some(c => /sidebar/i.test(c) && c !== 'group/sidebar-wrapper')) return false;
+        }
+        return true;
+      };
       const watchMuseLog = () => {
         if ((initHost !== 'muse.ai' && initHost !== 'www.muse.ai') ||
             !/^\/(?:(?:chat(?:\/[^/]+)?|thread\/(?!new\/?$)[^/]+)\/?)?$/.test(location.pathname)) return null;
         const logs = Array.from(document.querySelectorAll(
           '.hatch-chat-scrollbar [role="log"], .hatch-chat-scrollbar[role="log"]'
-        )).filter(museVisible);
+        )).filter(museChatNode);
         if (logs.length !== 1) return null;
         const log = logs[0];
         if (!log.querySelector('.whitespace-pre-line,.bg-chat-user-bubble,.text-chat-user-text') &&
@@ -1839,11 +1860,6 @@ __MAAM_AUTO_APPROVE_WATCHER__
       const museBusy = '[data-streaming="true"],[aria-busy="true"],[data-hatch-approval-surface],[data-testid*="streaming" i]';
       const museUnfinished = ['streaming','generating','sending','queued','waiting_approval','waiting-approval']
         .flatMap(value => ['[data-state="' + value + '" i]', '[data-status="' + value + '" i]']).join(',');
-      const museNonMessage = [
-        'button,[role="button"],[role="status"],form,[role="textbox"],[contenteditable]:not([contenteditable="false"]),.sr-only',
-        'blockquote,pre,code,.hatch-chat-reply-context-bubble,.hatch-chat-reply-context-bubble-user',
-        '.hatch-chat-reply-context-bubble-agent,[data-hatch-chat-idea-row],[data-hatch-media-owner]',
-      ].join(',');
       const checkMuseLog = () => {
         const { log, path, prior } = hatchWatch;
         const now = Date.now();
@@ -1854,14 +1870,17 @@ __MAAM_AUTO_APPROVE_WATCHER__
         if (now - state.sentAt < 2000 || now - state.lastMutAt < 1600) return;
         // A parallel progress indicator can outlive a pause between tokens.
         // Do not consume our one notification before the preview is ready.
-        if (!museVisible(log) || Array.from(document.querySelectorAll(museBusy)).some(museVisible) ||
+        if (!museChatNode(log) || Array.from(document.querySelectorAll(museBusy)).some(museVisible) ||
             log.closest(museUnfinished) || Array.from(log.querySelectorAll(museUnfinished)).some(museVisible)) return;
         const rows = log.querySelectorAll('.whitespace-pre-line,.bg-chat-user-bubble,.text-chat-user-text');
         for (let i = rows.length - 1; i >= 0; i--) {
           const el = rows[i];
-          if (el.closest(museNonMessage) || !museVisible(el)) continue;
+          if (!museChatNode(el)) continue;
           if (prior.has(el) || !el.matches('.whitespace-pre-line') ||
               el.closest('.bg-chat-user-bubble,.text-chat-user-text,[data-private],[data-sensitive],[data-testid="user" i],[data-testid="user-message" i]')) return;
+          const bubble = el.closest('.hatch-chat-groupable-bubble,[data-hatch-message-id],[data-message-id],[data-message-author-role],[data-role],[data-sender],[data-testid="assistant" i],[data-testid="assistant-message" i]') ||
+            el.parentElement?.closest('.flex.flex-col');
+          if (!bubble || bubble === log || !log.contains(bubble)) continue;
           for (let p = el; p && p !== log; p = p.parentElement) {
             for (const attr of ['data-message-author-role', 'data-role', 'data-sender', 'data-hatch-message']) {
               const role = p.getAttribute(attr);
