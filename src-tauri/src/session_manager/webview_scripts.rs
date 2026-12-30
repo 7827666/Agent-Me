@@ -805,8 +805,15 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         || (typeof s.usageRowFooter === 'string' && s.usageRowFooter.trim())
         || (typeof s.usage_row_footer === 'string' && s.usage_row_footer.trim())
         || null;
+      const rawReset = u.resetsAt ?? u.resets_at;
+      // Preserve the provider instant independently of the localized subtitle.
+      // Accept the same Unix seconds/milliseconds as muse_reset_epoch_ms.
+      let planResetAtMs;
+      if ((initHost === 'muse.ai' || initHost.endsWith('.muse.ai')) && Number.isFinite(rawReset)) {
+        const ms = rawReset < 10000000000 ? rawReset * 1000 : rawReset;
+        if (ms > 1000000000000 && ms < 10000000000000) planResetAtMs = Math.round(ms);
+      }
       if (!planSubtext) {
-        const rawReset = u.resetsAt ?? u.resets_at;
         if (typeof rawReset === 'number' && rawReset > 1000000000) {
           const ms = rawReset > 100000000000 ? rawReset : rawReset * 1000;
           const d = new Date(ms);
@@ -838,6 +845,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         planLabel,
         planValue,
         planSubtext,
+        ...(planResetAtMs !== undefined ? {planResetAtMs} : {}),
         planUsedPercent,
         extraLabel,
         extraValue,
@@ -2563,31 +2571,37 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         const sw = target.tagName === 'VIDEO' ? target.videoWidth : target.naturalWidth;
         const sh = target.tagName === 'VIDEO' ? target.videoHeight : target.naturalHeight;
         if (!sw || !sh) return window.__maamAvatarData || window.__maamApiAvatar || '';
-        const size = 72;
-        const canvas = document.createElement('canvas');
-        canvas.width = size;
-        canvas.height = size;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return window.__maamAvatarData || window.__maamApiAvatar || '';
         const side = Math.min(sw, sh);
         const sx = (sw - side) / 2;
         const sy = (sh - side) / 2;
-        ctx.drawImage(target, sx, sy, side, side, 0, 0, size, size);
-        const px = ctx.getImageData(0, 0, size, size).data;
-        let visible = 0;
-        for (let i = 3; i < px.length; i += 64) {
-          if (px[i] > 12) { visible++; if (visible >= 4) break; }
-        }
-        if (visible < 4) return window.__maamAvatarData || window.__maamApiAvatar || '';
-        let dataUrl = canvas.toDataURL('image/webp', 0.86);
-        if (!dataUrl || dataUrl.length < 32) {
-          dataUrl = canvas.toDataURL('image/png');
-        }
-        if (dataUrl && dataUrl.startsWith('data:image/') && dataUrl.length < 60000) {
-          window.__maamAvatarKey = srcKey;
-          window.__maamAvatarData = dataUrl;
-          window.__maamAvatarTier = matchedTier;
-          return dataUrl;
+        // WebKit may return PNG for WebP. Retry from the original frame
+        // at smaller sizes without raising the data URL limit.
+        const sizes = isMuseHost
+          ? [Math.min(side, 192), ...[128, 96, 72].filter(size => size < side)]
+          : [72];
+        const canvas = document.createElement('canvas');
+        for (const size of sizes) {
+          canvas.width = size;
+          canvas.height = size;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return window.__maamAvatarData || window.__maamApiAvatar || '';
+          ctx.drawImage(target, sx, sy, side, side, 0, 0, size, size);
+          const px = ctx.getImageData(0, 0, size, size).data;
+          let visible = 0;
+          for (let i = 3; i < px.length; i += 64) {
+            if (px[i] > 12) { visible++; if (visible >= 4) break; }
+          }
+          if (visible < 4) return window.__maamAvatarData || window.__maamApiAvatar || '';
+          let dataUrl = canvas.toDataURL('image/webp', 0.86);
+          if (!dataUrl || dataUrl.length < 32) {
+            dataUrl = canvas.toDataURL('image/png');
+          }
+          if (dataUrl && dataUrl.startsWith('data:image/') && dataUrl.length < 60000) {
+            window.__maamAvatarKey = srcKey;
+            window.__maamAvatarData = dataUrl;
+            window.__maamAvatarTier = matchedTier;
+            return dataUrl;
+          }
         }
       } catch (_) {}
       return window.__maamAvatarData || window.__maamApiAvatar || '';
@@ -2623,18 +2637,36 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         const section = /(?:使用情况|使用情況|用量|(?:^|\s)Usage\b)(.{1,240})/i.exec(text);
         if (!section) continue;
         const [plan, extra = ''] = section[1].split(/额外|額外|\b(?:extra|additional|top[- ]?up)\b/i, 2);
-        const reset = /(?:周限额重置时间|每周限額重設時間|週限額重設時間|weekly (?:limit|quota) resets?)\s*[:：]?\s*(?:(\d{1,2}月\s*\d{1,2}日)|(?:on\s+)?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:,\s*\d{4})?)?/i.exec(plan);
+        const reset = /(?:周限额重置时间|每周限額重設時間|週限額重設時間|weekly (?:limit|quota) resets?)\s*[:：]?\s*(?:(\d{1,2}月\s*\d{1,2}日)|(?:on\s+)?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2})(?:,\s*(\d{4}))?)?/i.exec(plan);
         if (!reset) continue;
         const used = readUsedPercent(plan);
         if (used === null) continue;
         const extraUsed = readUsedPercent(extra);
         const label = /免费版|免費版|\bFree\b/i.exec(plan);
+        // Some accounts include a local clock directly after the reset date.
+        // Preserve it when available. A date alone never means midnight.
+        const clock = (reset[1] || reset[2])
+          ? /^\s*(?:at\s+)?((?:[01]?\d|2[0-3]):[0-5]\d(?:\s*(?:AM|PM))?)(?!\d)/i.exec(plan.slice(reset.index + reset[0].length))
+          : null;
+        const stamp = cached?.planResetAtMs;
+        const now = Date.now();
+        let planResetAtMs;
+        if (!clock && Number.isSafeInteger(stamp) && stamp > now && stamp - now <= 8 * 86400000) {
+          const d = new Date(stamp);
+          const months = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+          const [month, day] = reset[1] ? reset[1].match(/\d+/g).map(Number)
+            : [months.indexOf(reset[2]?.toLowerCase()) + 1, Number(reset[3])];
+          if (month === d.getMonth() + 1 && day === d.getDate() &&
+              (!reset[4] || Number(reset[4]) === d.getFullYear())) planResetAtMs = stamp;
+        }
         const detail = {
           ...cached,
           planLabel: label ? label[0] : cached?.planLabel || '基础额度',
           planValue: '已使用 ' + used + '%',
           planUsedPercent: used,
-          planSubtext: reset[1] ? '周限额重置时间：' + reset[1] : /\d/.test(reset[0]) ? reset[0].trim() : null,
+          planSubtext: /\d/.test(reset[0])
+            ? (reset[1] ? '周限额重置时间：' + reset[1] : reset[0].trim()) + (clock ? ' ' + clock[1] : '') : null,
+          planResetAtMs,
         };
         if (extraUsed !== null) {
           const balance = /[（(][^()（）]{1,80}[）)]/.exec(extra);
@@ -2669,6 +2701,9 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         if (!visible) detail = window.__maamQuotaDetail || detail;
       }
       if (detail?.planLabel) {
+        if (detail.planResetAtMs != null && (!Number.isSafeInteger(detail.planResetAtMs) || detail.planResetAtMs <= Date.now())) {
+          detail = {...detail, planResetAtMs: undefined};
+        }
         const rem = typeof detail.planUsedPercent === 'number' ? Math.max(0, 100 - detail.planUsedPercent) : null;
         return { text: detail.planValue || detail.planLabel, pct: rem, detail };
       }
