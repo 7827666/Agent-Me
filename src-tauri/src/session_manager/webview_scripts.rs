@@ -1804,6 +1804,23 @@ __MAAM_AUTO_APPROVE_WATCHER__
       };
       let replyObs = null;
       let replyTimer = null;
+      // Muse's standalone chat log has no main landmark or author labels.
+      // Keep DOM identity local: a repeated answer is still a new turn, and
+      // neither the user's draft nor the answer belongs in its wake-up event.
+      let hatchWatch = null;
+      const museVisible = el => !el.closest('[hidden],[inert],[aria-hidden="true"]') && isVisibleBox(el, 1, 1);
+      const watchMuseLog = () => {
+        if ((initHost !== 'muse.ai' && initHost !== 'www.muse.ai') ||
+            !/^\/(?:(?:chat(?:\/[^/]+)?|thread\/(?!new\/?$)[^/]+)\/?)?$/.test(location.pathname)) return null;
+        const logs = Array.from(document.querySelectorAll(
+          '.hatch-chat-scrollbar [role="log"], .hatch-chat-scrollbar[role="log"]'
+        )).filter(museVisible);
+        if (logs.length !== 1) return null;
+        const log = logs[0];
+        if (!log.querySelector('.whitespace-pre-line,.bg-chat-user-bubble,.text-chat-user-text') &&
+            log.querySelector('[data-message-author-role],[data-role="assistant"]')) return null;
+        return { log, path: location.pathname, prior: new WeakSet(log.querySelectorAll('.whitespace-pre-line')) };
+      };
       const stopReplyWatch = () => {
         if (replyObs) {
           try { replyObs.disconnect(); } catch (_) {}
@@ -1816,13 +1833,55 @@ __MAAM_AUTO_APPROVE_WATCHER__
       };
       const disarmPending = () => {
         state.pending = false;
+        hatchWatch = null;
         stopReplyWatch();
+      };
+      const museBusy = '[data-streaming="true"],[aria-busy="true"],[data-hatch-approval-surface],[data-testid*="streaming" i]';
+      const museUnfinished = ['streaming','generating','sending','queued','waiting_approval','waiting-approval']
+        .flatMap(value => ['[data-state="' + value + '" i]', '[data-status="' + value + '" i]']).join(',');
+      const museNonMessage = [
+        'button,[role="button"],[role="status"],form,[role="textbox"],[contenteditable]:not([contenteditable="false"]),.sr-only',
+        'blockquote,pre,code,.hatch-chat-reply-context-bubble,.hatch-chat-reply-context-bubble-user',
+        '.hatch-chat-reply-context-bubble-agent,[data-hatch-chat-idea-row],[data-hatch-media-owner]',
+      ].join(',');
+      const checkMuseLog = () => {
+        const { log, path, prior } = hatchWatch;
+        const now = Date.now();
+        if (!log.isConnected || location.pathname !== path || hasActiveGroupJobs() || now - state.sentAt > 300000) {
+          disarmPending();
+          return;
+        }
+        if (now - state.sentAt < 2000 || now - state.lastMutAt < 1600) return;
+        // A parallel progress indicator can outlive a pause between tokens.
+        // Do not consume our one notification before the preview is ready.
+        if (!museVisible(log) || Array.from(document.querySelectorAll(museBusy)).some(museVisible) ||
+            log.closest(museUnfinished) || Array.from(log.querySelectorAll(museUnfinished)).some(museVisible)) return;
+        const rows = log.querySelectorAll('.whitespace-pre-line,.bg-chat-user-bubble,.text-chat-user-text');
+        for (let i = rows.length - 1; i >= 0; i--) {
+          const el = rows[i];
+          if (el.closest(museNonMessage) || !museVisible(el)) continue;
+          if (prior.has(el) || !el.matches('.whitespace-pre-line') ||
+              el.closest('.bg-chat-user-bubble,.text-chat-user-text,[data-private],[data-sensitive],[data-testid="user" i],[data-testid="user-message" i]')) return;
+          for (let p = el; p && p !== log; p = p.parentElement) {
+            for (const attr of ['data-message-author-role', 'data-role', 'data-sender', 'data-hatch-message']) {
+              const role = p.getAttribute(attr);
+              if (role !== null && !/^(assistant|model|bot|ai|muse)$/i.test(role)) return;
+            }
+          }
+          if (isPageBusy()) return;
+          state.seq += 1;
+          state.snippet = '网页会话收到新回复';
+          disarmPending();
+          return;
+        }
       };
       const startReplyWatch = () => {
         if (!replyObs && document.documentElement) {
           try {
-            replyObs = new MutationObserver(() => {
-              if (state.pending) state.lastMutAt = Date.now();
+            replyObs = new MutationObserver((changes) => {
+              if (state.pending && (!hatchWatch || changes.some(change => hatchWatch.log.contains(change.target)))) {
+                state.lastMutAt = Date.now();
+              }
             });
             replyObs.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
           } catch (_) {}
@@ -1834,6 +1893,7 @@ __MAAM_AUTO_APPROVE_WATCHER__
                 stopReplyWatch();
                 return;
               }
+              if (hatchWatch) return checkMuseLog();
               if (hasActiveGroupJobs()) {
                 disarmPending();
                 return;
@@ -1880,8 +1940,9 @@ __MAAM_AUTO_APPROVE_WATCHER__
         const now = Date.now();
         state.pending = true;
         state.sentAt = now;
-        state.sentNorm = normText(rawSent).slice(0, 80);
-        state.baselineSnap = extractLastAssistantSnippet();
+        hatchWatch = watchMuseLog();
+        state.sentNorm = hatchWatch ? '' : normText(rawSent).slice(0, 80);
+        state.baselineSnap = hatchWatch ? '' : extractLastAssistantSnippet();
         state.sawBusy = false;
         state.busyGoneAt = 0;
         state.lastMutAt = now;
@@ -1919,6 +1980,10 @@ __MAAM_AUTO_APPROVE_WATCHER__
       }, true);
 
       window.__maamPopWebReply = () => {
+        // Native polling is still active when a background WebView's JS
+        // intervals have been suspended.
+        if (hatchWatch) checkMuseLog();
+        else if (state.pending && Date.now() - state.sentAt > 300000) disarmPending();
         if (state.seq > state.poppedSeq) {
           state.poppedSeq = state.seq;
           return { seq: state.seq, snippet: state.snippet || '网页会话收到新回复' };

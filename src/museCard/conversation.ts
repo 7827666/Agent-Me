@@ -128,6 +128,7 @@ export function conversation(
   try { reviewFirst = localStorage.getItem(modeKey) === "confirm"; } catch { /* private WebView */ }
   let pending: { data: History; text: string } | undefined;
   let poll: number | undefined, debounce: number | undefined;
+  let lastWebUpdate = -Infinity;
   let wakeTimer: number | undefined;
   let wakeUntil = 0; // 0 = no attempt for this selection, -1 = already tried.
   let selection = 0;
@@ -512,6 +513,7 @@ export function conversation(
         window.clearTimeout(poll);
         window.clearTimeout(debounce);
         debounce = undefined;
+        lastWebUpdate = -Infinity;
         cancelInput();
         state = undefined;
         failed = loading = again = requestedAgain = false;
@@ -532,8 +534,20 @@ export function conversation(
       reader.sync();
     },
     invalidate(uuid: string | null) {
-      if (!selected || (uuid && uuid !== selected.uuid) || debounce !== undefined) return;
-      if (state?.source === "web" && !uuid) return;
+      if (!selected || (uuid && uuid !== selected.uuid)) return;
+      // A web completion may race the first read, a transient page error or
+      // the WebView becoming ready. Never warm a hidden page or revive a logout.
+      const awaitingWeb = !selected.offline && (!state || state.source === "unloaded");
+      if (state?.source === "web" || (uuid && awaitingWeb)) {
+        // WebKit can pause timers on an expanded, occluded card. Read the
+        // matching completion immediately and coalesce duplicate events.
+        const now = performance.now();
+        if (!uuid || now - lastWebUpdate < 160) return;
+        lastWebUpdate = now;
+        void reload(undefined, true);
+        return;
+      }
+      if (debounce !== undefined) return;
       debounce = window.setTimeout(() => { debounce = undefined; void reload(); }, 160);
     },
     listening(ticket: string) {

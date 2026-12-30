@@ -9,7 +9,12 @@ const send = readFileSync(new URL("../src-tauri/src/session_manager/muse_card_we
 assert.doesNotMatch(probe + send, /\b(?:fetch|XMLHttpRequest|WebSocket|localStorage|sessionStorage|postMessage|sendBeacon|innerHTML|href|cookieStore|KeyboardEvent|setTimeout|setInterval)\b/);
 assert.doesNotMatch(probe, /document\.(?:body|cookie)|\.(?:click|focus|scrollIntoView|dispatchEvent|setAttribute|appendChild|remove)\s*\(/);
 
-function check(read, submit, preview) {
+const source = readFileSync(new URL("../src-tauri/src/session_manager/webview_scripts.rs", import.meta.url), "utf8");
+const trackerStart = source.indexOf("    if (!window.__maamWebReplyTracker)");
+const watcher = source.slice(trackerStart, source.indexOf('\n  } catch (_) {}\n})();"#;', trackerStart));
+assert.ok(watcher.includes("window.__maamPopWebReply"));
+
+async function check(read, submit, preview, install) {
   let checks = 0;
   const equal = (got, want, label) => {
     if (JSON.stringify(got) !== JSON.stringify(want)) {
@@ -36,12 +41,13 @@ function check(read, submit, preview) {
     return { messages: result.messages, truncated: result.truncated };
   };
   const transcript = main(list(bubble("问", "user") + bubble("答")));
-  for (const url of ["https://muse.ai/", "https://www.muse.ai/c/a-B.1", "https://muse.ai/chat/123/",
-    "https://app.muse.ai/hatch/abc", "https://muse.ai/chat"]) {
+  for (const url of ["https://muse.ai/", "https://www.muse.ai/thread/a-B.1", "https://muse.ai/chat/123/",
+    "https://muse.ai/thread/main", "https://muse.ai/chat"]) {
     equal(run(transcript, url), { messages: [user("问"), bot("答")], truncated: false }, url);
   }
   for (const url of ["http://muse.ai/", "https://muse.ai:8443/", "https://muse.ai.example.invalid/chat",
     "https://notmuse.ai/chat", "https://muse.ai/login", "https://muse.ai/chat/settings",
+    "https://muse.ai/c/a-B.1", "https://app.muse.ai/hatch/abc", "https://muse.ai/hatch",
     "https://muse.ai/settings/usage", "https://muse.ai/network", "https://muse.ai/share/abc"]) {
     equal(run(transcript, url), empty, url);
   }
@@ -288,6 +294,98 @@ function check(read, submit, preview) {
     mutations.disconnect();
     return result;
   };
+  // Muse's chat region can be a standalone live log. Mounted messages have
+  // multiple rich-text blocks, sibling action menus, and no main landmark.
+  const hatch = body => '<div role="region" class="overflow-y-auto hatch-chat-scrollbar">' +
+    '<div role="log" class="flex flex-col">' + body + '</div></div>';
+  const mine = body => '<div class="hatch-chat-groupable-bubble bg-chat-user-bubble text-chat-user-text">' +
+    '<span class="sr-only">我</span><div class="text-start whitespace-pre-wrap">' + body + '</div></div>';
+  const para = text => '<div class="whitespace-pre-line">' + text + '</div>';
+  const answer = blocks => '<div class="flex flex-col"><div><div>' + blocks +
+    '<button>复制</button><button aria-label="更多">更多</button></div></div></div>';
+  const second = answer(para("第一段") + para("第二段<b>！</b>") + '<button>选项</button>');
+  const rows = '<div class="text-center">昨天</div>' + mine("新问题") + second;
+  const both = [user("新问题"), bot("第一段\n第二段！")];
+  const rootUrl = "https://muse.ai/";
+  const annotated = chat({ extra: bubble(options) });
+  const annotatedFeed = annotated.f.querySelector('[data-testid="message-list"]');
+  annotatedFeed.className = "hatch-chat-scrollbar";
+  annotatedFeed.setAttribute("role", "log");
+  equal(annotated.current().allowChoices, true, "styling a verified feed must not remove verified options");
+  const explicit = bubble(para("同一条") + para("两段"));
+  equal(run(hatch(explicit), rootUrl).messages, [bot("同一条\n两段")], "explicit author without a column wrapper");
+  equal(summary(hatch(explicit), rootUrl), bot("同一条\n两段"), "explicit author in standalone log");
+  equal(run(hatch(rows), rootUrl).messages, both, "standalone Muse chat region, multiple paragraphs");
+  equal(summary(hatch(rows), rootUrl), both[1], "native preview from the same chat region");
+  for (const path of ["thread/main", "thread/abc_34", "thread/task%3A%20%E7%94%B2", "thread/a-b/?a=1"]) {
+    equal(run(hatch(rows), rootUrl + path).messages, both, "Muse thread " + path);
+    equal(summary(hatch(rows), rootUrl + path), both[1], "thread widget " + path);
+    equal(run(transcript, rootUrl + path).messages.at(-1), bot("答"), "standard markup on thread " + path);
+  }
+  for (const path of ["thread/new", "thread/new/", "thread/%6Eew", "thread/", "thread/a/b", "thread/a%2Fb",
+    "thread/%00", "thread/%20", "thread/%GG", "thread/settings", "c/connector", "hatch", "login"]) {
+    equal(run(hatch(rows), rootUrl + path), empty, "not an active thread " + path);
+    equal(summary(hatch(rows), rootUrl + path), null, "no preview outside thread " + path);
+  }
+  const quote = '<div class="hatch-chat-reply-context-bubble hatch-chat-reply-context-bubble-user">' +
+    para("引用的问题") + '</div>';
+  const enriched = mine("第一问") + answer(quote + para("我先看一下。") + para("收到。")) +
+    '<div role="status">' + para("已读") + '</div><div class="text-center">刚刚</div>';
+  equal(run(hatch(enriched), rootUrl).messages, [user("第一问"),bot("我先看一下。\n收到。")], "skip context, controls and dates");
+  equal(summary(hatch(enriched), rootUrl), bot("我先看一下。\n收到。"), "do not quote a previous user");
+  const extras = '<div class="flex flex-col"><div class="whitespace-pre-line">菜单</div></div>' +
+    '<div role="textbox" contenteditable="true">未发送</div>';
+  equal(run(hatch(rows) + extras, rootUrl).messages, both, "stay inside log");
+  equal(run(hatch(rows) + hatch(enriched), rootUrl), empty, "ambiguous Muse panes");
+  equal(summary(hatch(rows) + hatch(enriched), rootUrl), null, "ambiguous preview");
+  equal(run('<div role="log">' + rows + '</div>', rootUrl), empty, "unscoped log is not a transcript");
+  equal(run(hatch(para("未知区域") + '<button>' + para("隐藏按钮") + '</button>'), rootUrl), empty, "no loose text in timeline");
+  equal(run(hatch(rows + '<form><textarea>未发送</textarea></form>') +
+    '<form><textarea aria-label="Message Muse"></textarea><button>发送</button></form>', rootUrl).messages, both, "display-only, no editor binding");
+  equal(summary(hatch(rows + mine("还在等")), rootUrl), null, "never show the user or old reply as latest");
+  equal(summary(hatch(rows + '<div data-private>' + second + '</div>'), rootUrl), null, "private last message");
+  equal(summary(hatch(rows + '<div data-streaming="true">' + second + '</div>'), rootUrl), null, "unfinished native block");
+  equal(summary(hatch(rows + answer(para("密码：") + para("12345"))), rootUrl), null, "no partial sensitive preview");
+  equal(summary(hatch(rows + '<div data-hatch-approval-surface="panel">' + second + '</div>'), rootUrl), null, "approval panel");
+  // Keep the same live log mounted, as in a WebView after the user sends.
+  fixture.innerHTML = hatch(rows);
+  const log = fixture.querySelector('[role="log"]');
+  const loc = new URL(rootUrl);
+  log.insertAdjacentHTML("beforeend", mine("新发的一句"));
+  equal(JSON.parse(read(loc)).messages.at(-1), user("新发的一句"), "new question in the same view");
+  equal(JSON.parse(preview(loc)), null, "do not cache a question");
+  log.insertAdjacentHTML("beforeend", answer(para("新回复") + para("下一段")));
+  const current = JSON.parse(read(loc));
+  equal(current.messages.at(-1), bot("新回复\n下一段"), "new response in the same view");
+  equal([current.canSend,current.allowChoices], [false,false], "a log does not authorize a click");
+  equal(JSON.parse(preview(loc)), bot("新回复\n下一段"), "new reply in native preview");
+
+  const attributed = (attr, text) => '<div ' + attr + '>' + answer(para(text)) + '</div>';
+  for (const attr of ['data-sender="human"', 'data-sender="self"', 'data-role="user"', 'data-hatch-message="me"']) {
+    equal(summary(hatch(rows + attributed(attr, "我的话")), rootUrl), null, "never infer a user as Muse " + attr);
+    equal(run(hatch(attributed(attr, "我的话")), rootUrl).messages, [user("我的话")], "one user row " + attr);
+  }
+  for (const tag of ["tool", "system", "unknown"]) {
+    equal(summary(hatch(rows + attributed('data-sender="' + tag + '"', "日志")), rootUrl), null, "not a Muse answer");
+  }
+  const quoted = '<div class="hatch-chat-reply-context-bubble-user">' + mine("旧提问") + '</div>';
+  equal(summary(hatch(answer(quoted + para("回复"))), rootUrl), bot("回复"), "quoted question before reply");
+  equal(run(hatch(answer(para("回复<blockquote>引用</blockquote>"))), rootUrl).messages, [bot("回复")], "quoted text nested in paragraph");
+  equal(summary(hatch(answer(para("开头") + '<div data-private>' + para("隐藏") + '</div>' + para("结尾"))), rootUrl),
+    null, "never reassemble an incomplete private reply");
+  for (const sender of ["assistant","human","unknown"]) {
+    const supplemental = '<div data-sender="' + sender + '">提示</div>';
+    const pending = chat({extra:bubble("提问", "user") + supplemental}).current();
+    equal([pending.canSend, pending.allowChoices], [false,false], "new role-only rows do not grant send " + sender);
+  }
+
+  for (const attr of ['data-sender="assistant"', 'data-role="bot"', 'data-sender="self"']) {
+    const envelope = '<div ' + attr + '><span data-testid="message-bubble">' + options + '</span></div>';
+    const candidate = chat({extra:envelope});
+    const result = candidate.current();
+    equal([result.canSend, result.allowChoices, candidate.attempt(result.revision), candidate.events.length],
+      [false,false,false,0], "a sender-only parent must not enable actions " + attr);
+  }
   const thread = (html, controls = "") => main(list(bubble("旧消息") + bubble("问", "user") + html) + controls);
   equal(summary(transcript), bot("答"), "read-only reply without a composer");
   equal(summary(list(bubble("仅供查看"))), bot("仅供查看"), "dedicated feed without a main");
@@ -302,8 +400,8 @@ function check(read, submit, preview) {
     '<div data-sender="assistant"><span data-testid="message-bubble">答</span></div>',
   ]) equal(summary(thread(row)), bot("答"), "explicit widget speaker " + row);
   equal(summary('<div data-sender="assistant">答</div>'), null, "a speaker alone does not identify a transcript");
-  equal(run(thread('<div data-sender="assistant">答</div>')).messages.at(-1), user("问"),
-    "widget-specific boundaries never change the card transcript");
+  equal(run(thread('<div data-sender="assistant">答</div>')).messages.at(-1), bot("答"),
+    "the card must also see a sender-only reply in a dedicated feed");
   for (const tail of [
     '<div data-sender="user">提问</div>', '<div data-sender="self">提问</div>',
     '<div data-sender="unknown">未知来源</div>', '<div data-state="streaming">生成中</div>',
@@ -372,6 +470,77 @@ function check(read, submit, preview) {
     equal(summary(transcript), null, "pending chat " + name);
     delete window[name];
   }
+  // Invoke the actual page watcher as Rust does. The timer never fires in
+  // this fixture, modelling a background tab where WebKit suspends timers.
+  fixture.innerHTML = hatch(rows) + '<textarea aria-label="Message Muse"></textarea>';
+  const watcherUrl = new URL("https://muse.ai/thread/main");
+  let now = 10000;
+  const waitForMutation = async () => { await Promise.resolve(); now += 3000; };
+  install(watcherUrl, { now: () => now }, () => 1, () => {});
+  const pop = () => window.__maamPopWebReply();
+  const start = () => {
+    const field = fixture.querySelector("textarea");
+    field.value = "再来一条";
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    field.value = "";
+    equal(window.__maamWebReplyTracker.pending, true, "watcher armed");
+  };
+  const activeFeed = fixture.querySelector('[role="log"]');
+  for (let seq = 1; seq <= 2; seq++) {
+    start();
+    activeFeed.insertAdjacentHTML("beforeend", mine("再来一条"));
+    await waitForMutation();
+    equal(pop(), null, "a posted question is not a reply");
+    activeFeed.insertAdjacentHTML("beforeend", '<div data-state="streaming">' + answer(para("内容相同")) + '</div>');
+    await waitForMutation();
+    equal(pop(), null, "wait for the end of a streamed response");
+    activeFeed.lastElementChild.removeAttribute("data-state");
+    activeFeed.lastElementChild.querySelector(".whitespace-pre-line").textContent = "内容相同";
+    await waitForMutation();
+    equal(pop(), {seq,snippet:"网页会话收到新回复"}, "fresh web turn wakes the card without polling the transcript");
+    equal(pop(), null, "one completion per reply");
+    equal(JSON.parse(preview(watcherUrl)), bot("内容相同"), "pending cleared before preview");
+  }
+  start();
+  activeFeed.insertAdjacentHTML("beforeend", mine("等待完整回复"));
+  for (const attr of ['data-hatch-chat-idea-row', 'data-sender="human"', 'data-role="tool"', 'data-sender="unknown"', 'contenteditable', 'inert']) {
+    activeFeed.insertAdjacentHTML("beforeend", '<div ' + attr + '>' + answer(para("非回复")) + '</div>');
+    await waitForMutation();
+    equal(pop(), null, "not an assistant update " + attr);
+    activeFeed.lastElementChild.remove();
+  }
+  activeFeed.insertAdjacentHTML("beforeend", answer(para("未完成")));
+  const evolving = activeFeed.lastElementChild;
+  for (const attr of ['data-streaming="true"', 'data-status="sending"', 'data-state="queued"', 'aria-busy="true"']) {
+    activeFeed.insertAdjacentHTML("beforeend", "<div " + attr + ">等待中</div>");
+    await waitForMutation();
+    equal(pop(), null, "do not consume the completion before a busy sibling settles " + attr);
+    activeFeed.lastElementChild.remove();
+  }
+  evolving.querySelector(".whitespace-pre-line").textContent = "最终文字";
+  await waitForMutation();
+  equal(pop(), {seq:3,snippet:"网页会话收到新回复"}, "the actual completion still wakes the card");
+  equal(JSON.parse(preview(watcherUrl)), bot("最终文字"), "final text available at wake-up");
+  fixture.insertAdjacentHTML("beforeend", '<div aria-hidden="true">' + hatch(rows) +
+    '<div aria-busy="true">隐藏</div></div>');
+  for (const path of ["/", "/chat", "/chat/current", "/thread/main"]) {
+    watcherUrl.pathname = path;
+    start();
+    activeFeed.insertAdjacentHTML("beforeend", mine("下一问") + answer(para("新回复")));
+    fixture.insertAdjacentHTML("beforeend", '<div data-streaming="true">生成中</div>');
+    await waitForMutation();
+    equal(pop(), null, "external busy indicator " + path);
+    fixture.lastElementChild.remove();
+    await waitForMutation();
+    equal(pop()?.snippet, "网页会话收到新回复", "ignore a hidden duplicate chat " + path);
+    equal(JSON.parse(preview(watcherUrl)), bot("新回复"), "active log only " + path);
+  }
+  start();
+  watcherUrl.pathname = "/thread/another";
+  activeFeed.insertAdjacentHTML("beforeend", answer(para("另一个话题")));
+  await waitForMutation();
+  equal(pop(), null, "no cross-thread completion");
+  equal(window.__maamWebReplyTracker.pending, false, "navigation does not strand pending state");
   return checks;
 }
 
@@ -380,7 +549,9 @@ const html = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Sec
   '<div id="fixture"></div><output></output><script>try {' +
   'const read = function(location){return (\n' + probe + '\n(false))};' +
   'const widget = function(location){return (\n' + probe + '\n(true))};' +
-  'const n = (' + check.toString() + ')(read,' + send + ',widget);' +
-  'document.querySelector("output").textContent="passed "+n;' +
+  'const install = function(location,Date,setInterval,clearInterval){const initHost=location.hostname;\n' + watcher + '\n};' +
+  '(' + check.toString() + ')(read,' + send + ',widget,install).then(' +
+  'n=>document.querySelector("output").textContent="passed "+n,' +
+  'e=>document.querySelector("output").textContent="failed "+e.message);' +
   '} catch(e) {document.querySelector("output").textContent="failed "+e.message;}</script>';
 await runCardFixture("Muse card web transcript", html);

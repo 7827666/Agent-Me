@@ -4,19 +4,27 @@
   const empty = widget ? "null" : '{"messages":[],"truncated":false,"canSend":false,"allowChoices":false,"revision":""}';
   try {
     if (window !== window.top || location.protocol !== "https:" || location.port ||
-        !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*muse\.ai$/i.test(location.hostname) ||
-        !/^\/(?:(?:chat|c|hatch)(?:\/[\w.-]+)?\/?)?$/.test(location.pathname) ||
-        /^\/(?:chat|c|hatch)\/(?:login|settings|account|profile|auth|network|share)\/?$/i.test(location.pathname)) {
-      return empty;
+        location.username || location.password || !/^(?:www\.)?muse\.ai$/i.test(location.hostname)) return empty;
+    // /c/ identifies a connector, /hatch closes an OAuth flow. Neither is a chat.
+    const route = /^\/(?:chat(?:\/([^/]+))?|thread\/([^/]+))?\/?$/.exec(location.pathname);
+    if (!route || location.pathname.startsWith("//")) return empty;
+    if (route[1] || route[2]) {
+      const id = decodeURIComponent(route[1] || route[2]).trim();
+      if (!id || /[\/\\\u0000-\u001f\u007f]/.test(id) ||
+          /^(?:login|settings|account|profile|auth|network|share)$/i.test(id) ||
+          (route[2] && id === "new")) return empty;
     }
 
+    const quote = ".hatch-chat-reply-context-bubble,.hatch-chat-reply-context-bubble-agent,.hatch-chat-reply-context-bubble-user";
     const excluded = [
       "nav", "aside", "header", "footer", "dialog", "form", "button", "input", "textarea", "select",
       ...(widget ? [] : ["a"]), "script", "style", "noscript", "template", "svg", "iframe", "time", "audio", "video",
       "[hidden]", "[inert]", "[aria-hidden=true]", "[aria-modal=true]", "[contenteditable]:not([contenteditable=false])",
       '[role="button"]', widget ? '[role="link"]:not(a)' : '[role="link"]', '[role="textbox"]', '[role="search"]', '[role="navigation"]',
       '[role="complementary"]', '[role="dialog"]', '[role="menu"]', '[role="toolbar"]',
-      '[data-hatch-avatar-host]', '[data-hatch-media-owner]', '[data-sensitive]', '[data-private]',
+      quote,
+      "[data-hatch-approval-surface]", "[data-hatch-chat-idea-row]", '[role="menuitem"]',
+      "[data-hatch-avatar-host]", '[data-hatch-media-owner]', '[data-sensitive]', '[data-private]',
       '[role="status"]', '[role="alert"]', '.sr-only', '.visually-hidden', 'details:not([open])',
       '[data-message-author-role="system" i]', '[data-message-author-role="tool" i]', '[data-role="system" i]', '[data-role="tool" i]',
       ...["sidebar", "side-panel", "settings", "login", "composer", "draft", "password", "sensitive",
@@ -46,24 +54,30 @@
     };
     // Never concatenate separate panes. A lone dedicated feed without a main
     // landmark is readable, but it cannot establish ownership of an editor.
+    const hatchLog = el => el.matches('[role="log"]') && !!el.closest(".hatch-chat-scrollbar");
     const mains = Array.from(document.querySelectorAll('main,[role="main"]')).filter(mounted);
     const lists = Array.from(document.querySelectorAll(list)).filter(mounted);
-    if (mains.length > 1 || (!mains.length && (lists.length !== 1 || !lists[0].matches(feed)))) return empty;
+    if (mains.length > 1) return empty;
     const main = mains[0];
+    if (!main && (lists.length !== 1 || !(lists[0].matches(feed) || hatchLog(lists[0])))) return empty;
     const localLists = main ? lists.filter(el => main.contains(el)) : lists;
     if (localLists.length > 1) return empty;
     const root = localLists[0] || main;
-    const message = [
+    const mine = ".bg-chat-user-bubble,.text-chat-user-text";
+    const paragraph = ".whitespace-pre-line";
+    const hatch = hatchLog(root) && !!root.querySelector(mine + "," + paragraph);
+    const standard = [
       "[data-message-id]", "[data-message-author-role]", "[data-hatch-message-id]", "[data-hatch-message]",
       '[data-role="assistant"]', '[data-role="user"]', '[data-testid="message-bubble"]',
       '[data-testid="assistant-message" i]', '[data-testid="user-message" i]', '[data-testid="assistant-response" i]',
-      // A sender can be the only marker on a turn, or on a child of its ID.
-      // Keep unknown senders as boundaries so the previous reply stays hidden.
-      ...(widget ? ['[data-testid="assistant" i]', '[data-testid="user" i]', '[data-sender]',
-        ...["assistant", "model", "bot", "ai", "muse", "user", "human", "self", "me"]
-          .map(role => '[data-role="' + role + '" i]')] : []),
       '[class~="message-bubble" i]', '[class*="message-bubble-" i]',
     ].join(",");
+    // Supplemental sender markers can identify a row inside a feed, but
+    // must not grant permission to type into an editor.
+    const supplemental = ['[data-testid="assistant" i]', '[data-testid="user" i]', '[data-sender]',
+      ...["assistant", "model", "bot", "ai", "muse", "user", "human", "self", "me"]
+        .map(role => '[data-role="' + role + '" i]')].join(",");
+    const message = widget || localLists.length ? standard + "," + supplemental : standard;
     const turn = '[data-testid*="conversation-turn" i],[data-testid="message-text"],[class*="message-content" i],[class~="chat-message" i],[class*="chat-message-" i]';
     const fallback = 'article,[class*="markdown" i],[class~="prose" i],[data-testid="assistant"],[data-testid="response"]';
     // A log alongside unwrapped message rows is not necessarily the chat.
@@ -72,10 +86,62 @@
         if (!root.contains(el) && !el.contains(root) && mounted(el)) return empty;
       }
     }
-    // Keep one DOM boundary per bubble. Distinct rows can legitimately have
-    // identical text. A conversation turn can itself contain several bubbles.
     const rows = new Set();
-    for (const el of root.querySelectorAll([message, turn, fallback].join(","))) {
+    const turns = new Map();
+    const hatchQuote = quote + ",blockquote";
+    // A Hatch reply consists of several text blocks in the same column.
+    // Never include the surrounding menus, quoted messages or date labels.
+    // An explicit sender on any ancestor takes priority over this layout.
+    function hatchRole(el) {
+      let result = "assistant";
+      for (let p = el; p && p !== root; p = p.parentElement) {
+        if (p.matches(mine + ',[data-testid="user" i],[data-testid="user-message" i]')) return "user";
+        for (const attr of ["data-message-author-role", "data-role", "data-sender", "data-hatch-message"]) {
+          const value = p.getAttribute(attr);
+          if (value === null) continue;
+          if (/^(user|human|self|me)$/i.test(value)) return "user";
+          if (!/^(assistant|model|bot|ai|muse)$/i.test(value)) result = "unknown";
+        }
+      }
+      return result;
+    }
+
+    function collectHatch() {
+      const candidates = [mine, paragraph, message].join(",");
+      for (const el of root.querySelectorAll(candidates)) {
+        if (el.closest(hatchQuote + ",a,pre,code")) continue;
+        if (widget && el.closest("[data-sensitive],[data-private]")) {
+          rows.clear();
+          continue;
+        }
+        if (!mounted(el)) continue;
+        const own = el.closest(mine);
+        if (own && own !== el) continue;
+        const block = el.matches(paragraph);
+        // A data-message-id on an envelope must not duplicate its children.
+        if (!own && !block && el.querySelector(candidates)) continue;
+        if (!own && el.parentElement?.closest(paragraph)) continue;
+        const boundary = el.closest(".hatch-chat-groupable-bubble,[data-hatch-message-id],[data-message-id]");
+        const row = own || boundary || (block ? el.closest(message) || el.parentElement?.closest(".flex.flex-col") : el);
+        if (!row || row === root || !root.contains(row) || !mounted(row)) continue;
+        const role = own ? "user" : block ? hatchRole(el) : speaker(el);
+        const item = turns.get(row) || { role, parts: [] };
+        if (item.role !== role) item.role = "unknown";
+        if (own) {
+          item.parts = Array.from(own.querySelectorAll(".whitespace-pre-wrap")).filter(node =>
+            !node.closest(hatchQuote) && mounted(node));
+          if (!item.parts.length) item.parts.push(own);
+        } else {
+          item.parts.push(el);
+        }
+        turns.set(row, item);
+        rows.add(row);
+      }
+    }
+
+    // Keep one boundary per bubble; two replies can have identical text.
+    if (hatch) collectHatch();
+    else for (const el of root.querySelectorAll([message, turn, fallback].join(","))) {
       const inList = el.closest(list);
       const explicit = el.matches(message);
       if (!inList && (!el.closest('main,[role="main"]') || (!explicit && !el.matches(turn)))) continue;
@@ -93,6 +159,7 @@
     }
 
     function speaker(el) {
+      if (turns.has(el)) return turns.get(el).role;
       let inferred = "unknown";
       for (let p = el; p && !p.matches(list + ',main,[role="main"]'); p = p.parentElement) {
         const role = p.getAttribute("data-message-author-role") || p.getAttribute("data-role") ||
@@ -126,7 +193,7 @@
           if (child.nodeType === 3) {
             text += child.nodeValue.slice(0, 16001 - text.length);
           } else if (child.nodeType === 1) {
-            if (!allowed(child)) { complete = false; continue; }
+            if ((hatch && child.matches("blockquote")) || !allowed(child)) { complete = false; continue; }
             const block = /^(BR|P|DIV|PRE|BLOCKQUOTE|LI|TR|H[1-6])$/.test(child.tagName);
             if (block && text && !text.endsWith("\n")) text += "\n";
             const start = text.length;
@@ -142,7 +209,13 @@
           }
         }
       }
-      walk(row);
+      const parts = turns.get(row)?.parts;
+      if (parts?.length) {
+        for (const part of parts) {
+          if (text && !text.endsWith("\n")) text += "\n";
+          walk(part);
+        }
+      } else walk(row);
       if (/-----BEGIN [A-Z ]*PRIVATE KEY/i.test(text)) return { content: "", complete: false };
       if (widget) {
         text = text.replace(/(?:\x60{3}|~~~)[\s\S]*?(?:\x60{3}|~~~|$)|\x60[^\x60\n]*(?:\x60|$)/g, "[代码]")
@@ -169,7 +242,7 @@
       let confirmed = false;
       for (let p = row; p && !p.matches(list + ',main,[role="main"]'); p = p.parentElement) {
         if (p.matches("code,pre")) return false;
-        if (!widget && !p.matches(message + "," + turn)) continue;
+        if (!widget && !p.matches(standard + "," + turn)) continue;
         if (!widget && p !== row) {
           const outer = readText(p);
           if (!outer.complete || outer.content !== content) return false;
@@ -194,7 +267,7 @@
       return true;
     };
     const blocked = [
-      'dialog[open]', '[role="dialog"]', '[role="alertdialog"]', '[aria-modal="true"]',
+      '[data-hatch-approval-surface]', 'dialog[open]', '[role="dialog"]', '[role="alertdialog"]', '[aria-modal="true"]',
       '[aria-busy="true"]', '[data-streaming="true"]', '[data-testid*="approv" i]',
       '[class*="approval" i]', '[data-testid*="confirm" i]', '[data-testid*="stop" i]',
       '[class*="permission" i]', '[class*="authorize" i]', '[class*="consent" i]', '[data-testid*="permiss" i]',
@@ -211,7 +284,8 @@
     if (widget) {
       const row = latestRow;
       if (!row || !mounted(row) || lists.length > 1 || (main && lists.length !== localLists.length) ||
-          speaker(row) !== "assistant" || !explicitAssistant(row) ||
+          speaker(row) !== "assistant" || (!hatch && !explicitAssistant(row)) ||
+          (hatch && (hatchRole(row) !== "assistant" || row.querySelector("[data-private],[data-sensitive]"))) ||
           Array.from(row.querySelectorAll(message)).some(el => allowed(el) && conflictingSpeaker(el)) ||
           inProgress ||
           window.__maamWebReplyTracker?.pending || Object.keys(window.__maamGroupJobs || {}).length ||
@@ -280,6 +354,15 @@
 
     // Keep ordinary messages visible even while another action blocks replies.
     // Inspect control state only. Never include a draft, attachment or URL in IPC.
+    // Inferred layout and a sender-only wrapper are evidence for display
+    // only, even when the wrapper also contains a generic message-bubble.
+    let readOnly = hatch;
+    for (let el = latestRow; !readOnly && el && el !== root; el = el.parentElement) {
+      readOnly = el.matches(supplemental) && !el.matches(standard);
+    }
+    if (readOnly) {
+      return JSON.stringify({ messages, truncated, canSend: false, allowChoices: false, revision: "" });
+    }
     const editors = Array.from(document.querySelectorAll('textarea,[contenteditable="true"],[role="textbox"]'));
     const buttons = Array.from(document.querySelectorAll("button"));
     const visibleEditors = editors.filter(shown);

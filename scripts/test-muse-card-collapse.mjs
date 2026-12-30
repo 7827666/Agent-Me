@@ -176,6 +176,61 @@ async function test(api) {
   await wait();
   check(reads().length === beforeWidget + 1 && calls("viewed").length === totalViewed,
     "reopening the current session from a widget refreshes its hidden view once");
+  // With foreground notifications suppressed, only the account-specific
+  // completion reaches this occluded card, with no unread update.
+  const selected = current();
+  emit("state", {...state, sessions: many, activeUuid: selected});
+  api.read = uuid => ({uuid, source: "web", messages: []});
+  await click(".refresh");
+  const emptyReads = reads().length;
+  emit("history-changed", null);
+  emit("history-changed", "another-account");
+  await wait(200);
+  check(reads().length === emptyReads && !visible(".bubble"), "ignore unrelated web updates");
+  api.read = uuid => ({uuid, source: "web", messages: [{role:"assistant", content:"新网页回复"}]});
+  emit("history-changed", selected);
+  emit("history-changed", selected);
+  check(reads().length === emptyReads + 1, "web completion must not wait for a suspended page timer");
+  await wait(200);
+  check(reads().length === emptyReads + 1 && reads().at(-1) === selected
+    && find(".bubble")?.textContent === "新网页回复", "read a selected web reply once while occluded");
+  api.read = uuid => new Promise(resolve => { finishRead = () => resolve({uuid, source: "web", messages: []}); });
+  await click(".refresh");
+  const pendingWebReads = reads().length;
+  emit("history-changed", selected);
+  check(reads().length === pendingWebReads, "never overlap reads of the same page");
+  api.read = uuid => ({uuid, source: "web", messages: [{role:"assistant", content:"第二条网页回复"}]});
+  finishRead();
+  await wait();
+  check(reads().length === pendingWebReads + 1 && find(".bubble")?.textContent === "第二条网页回复",
+    "resume one occluded completion queued during an older read");
+  check(calls("viewed").length === totalViewed && !calls("prewarm_muse_card").length,
+    "web completion cannot acknowledge or prewarm an occluded card");
+  await click(".collapse");
+  api.read = uuid => new Promise(resolve => { finishRead = () => resolve({uuid, source:"web", messages:[]}); });
+  await click(".hero");
+  const initialWebReads = reads().length;
+  emit("history-changed", selected);
+  api.read = uuid => ({uuid, source:"web", messages:[{role:"assistant",content:"展开时收到网页回复"}]});
+  finishRead();
+  await wait();
+  check(reads().length === initialWebReads + 1 && find(".bubble")?.textContent === "展开时收到网页回复"
+    && calls("viewed").length === totalViewed, "completion during a hidden first read survives the empty result");
+  for (const previous of ["unloaded", "failure", "offline"]) {
+    await click(".collapse");
+    api.read = uuid => previous === "failure" ? Promise.reject(Error("transient"))
+      : {uuid, source:previous, messages:[]};
+    await click(".hero");
+    const initial = reads().length;
+    api.read = uuid => ({uuid, source:"web", messages:[{role:"assistant",content:"网页已就绪"}]});
+    emit("history-changed", selected);
+    await wait();
+    const retry = previous !== "offline";
+    check(reads().length === initial + Number(retry) && (!retry || find(".bubble")?.textContent === "网页已就绪")
+      && calls("viewed").length === totalViewed && !calls("prewarm_muse_card").length,
+      "occluded completion after " + previous);
+  }
+  api.read = api.history;
   delete document.hidden;
   check(api.calls.find(([key]) => key === "viewed")?.[2] === state.sessions[4].unreadVersion,
     "missing unread version on receipt");

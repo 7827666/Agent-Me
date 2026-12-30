@@ -1994,6 +1994,12 @@ impl SessionManager {
             };
             let seq = val.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
             if seq == 0 { continue; }
+            // A focused conversation can suppress notifications. Refresh the
+            // selected card independently, without forwarding the snippet.
+            #[cfg(any(target_os = "macos", windows))]
+            if key.provider_id.is_muse() {
+              crate::muse_card::history_changed(&app, Some(&key.uuid));
+            }
             // Even when notifications are suppressed, a completed web reply
             // should reach the selected widget. Never forward notification text.
             #[cfg(target_os = "macos")]

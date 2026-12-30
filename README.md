@@ -22,6 +22,7 @@
 - **Muse 桌面卡片（macOS、Windows）** 打开「消息」，点击搜索框下方的「桌面卡片」。侧栏收起时，按 `⌘K` 或 `Ctrl+K` 搜索「卡片」，也可以右击菜单栏或托盘图标选择「Muse 桌面卡片」。
   - 点击小头像只切换卡片里的会话，点击大头像进入主窗口。悬停查看剩余额度、重置时间和节点。卡片默认不置顶，可点图钉置顶。
   - 点图钉旁的收起按钮，卡片变成置顶头像栏，显示主头像、最多三个副头像和未读角标。拖动顶部短横条移动，滚动或点底部箭头找其他会话，点任意头像展开该会话，并恢复原来的大小和置顶状态。
+  - 网页会话会显示当前话题已加载的文字。展开的卡片在收到回复时更新，也会在可见时定期检查。系统小组件只展示已完成且可识别的回复摘要。网页输入框无法确认时，点大头像进入主窗口回复。
   - 长消息可滚动阅读。点「3 个选项」只跳转，点具体选项直接回复。语音默认「立即发」，可切到「先确认」核对收件人和文字。需要系统语音识别支持和麦克风权限。
   - 卡片会在桌面显示会话内容。共享屏幕前可以点 × 关闭，重新点击入口即可打开。退出 AgentMe 时卡片一起关闭。
 - **轻量简洁双主题 UI** 支持亮色和暗色主题。可在顶部独立折叠 **「导航」** 和 **「列表」** 边栏，也可拖拽调整宽度。
@@ -109,7 +110,7 @@ npm run tauri -- build --config src-tauri/tauri.desktop.conf.json
 
 ### Muse 桌面卡片回归
 
-在项目根目录运行 `node scripts/test-muse-card-entry.mjs`，用模拟数据验证主窗口的开启按钮、窄栏布局和命令面板。运行 `node scripts/test-muse-card-interactions.mjs`、`node scripts/test-muse-card-send-mode.mjs` 和 `node scripts/test-muse-card-web.mjs` 检查会话切换、长选项和发送边界。可用 `CHROME_BIN` 指定本机 Chrome 或 Chromium。这些测试不会使用真实账号、录音或发送消息。macOS 的语音权限需在打包后的应用中验证。
+在项目根目录运行 `node scripts/test-muse-card-entry.mjs`，用模拟数据验证主窗口的开启按钮、窄栏布局和命令面板。运行 `node scripts/test-muse-card-interactions.mjs`、`node scripts/test-muse-card-send-mode.mjs` 和 `node scripts/test-muse-card-web.mjs` 检查会话切换、长选项、发送边界、网页多段回复、生成状态和后台刷新。可用 `CHROME_BIN` 指定本机 Chrome 或 Chromium。这些测试不会使用真实账号、录音或发送消息。macOS 的语音权限需在打包后的应用中验证。
 
 ### 验证 macOS 小组件
 
